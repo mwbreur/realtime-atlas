@@ -25,7 +25,7 @@ Requires **Node.js 18+** (tested on v22). Nothing else — no npm install, no bu
 node bridge.mjs
 ```
 
-With a local engine on `http://127.0.0.1:8080` that's it. Open `http://localhost:4190`.
+With a local engine on `http://127.0.0.1:8080` that's it. The bridge binds to loopback by default. Open `http://localhost:4190`.
 
 Point it somewhere else:
 
@@ -33,18 +33,21 @@ Point it somewhere else:
 STRATA_URL=http://myserver:8080 BRIDGE_BIND=127.0.0.1 node bridge.mjs
 ```
 
-### Password for chat (recommended whenever exposed)
+### Network exposure and authentication
 
-Observation (live feed, model rail, viewer) is open. Chat/generation endpoints accept any
-caller **unless** you set a key — so set one whenever the port is reachable by strangers:
+The bridge binds to `127.0.0.1` by default. A non-loopback bind is refused unless
+`REALTIME_KEY` is set. For example, to bind to a private interface:
 
 ```bash
-REALTIME_KEY=*** secret> node bridge.mjs
+REALTIME_KEY='replace-with-a-long-random-secret' BRIDGE_BIND=192.168.1.10 node bridge.mjs
 ```
 
-Visitors enter the key once to unlock chat; wrong/missing key → 401. Without a key set,
-*anyone who reaches the port can burn your GPU through `/chat`* — fine on localhost while
-testing, never on an exposed bind.
+**Important: this is not yet a safe public deployment.** The key currently gates
+`POST /chat` only. Observation endpoints (`/events`, `/buffer`, `/recording`, `/feed`,
+`/agent-live`, `/model`) are not yet authenticated and can expose prompt previews,
+generated token content, recordings, or host/model details. Do not expose the bridge to
+untrusted networks or the public internet until the endpoint-authentication work is merged.
+Visitors enter the key once to unlock chat; wrong/missing key → 401.
 
 ## Configuration (all env vars, all optional)
 
@@ -52,7 +55,7 @@ testing, never on an exposed bind.
 |-----------------|------------------------------------|----------------------------------------------|
 | `STRATA_URL`    | `http://127.0.0.1:8080`            | Your engine's base URL                        |
 | `BRIDGE_PORT`   | `4190`                             | Port the bridge listens on                    |
-| `BRIDGE_BIND`   | `0.0.0.0`                          | Bind address (`127.0.0.1` = local only)       |
+| `BRIDGE_BIND`   | `127.0.0.1`                        | Bind address (`127.0.0.1` = local only)       |
 | `REALTIME_KEY`  | *(empty)*                          | Password gating chat/generation endpoints     |
 | `STRATA_LAUNCH` | strata launch-json path            | Strata-only extra model detail; ignored safely on other engines |
 
