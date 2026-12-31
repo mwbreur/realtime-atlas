@@ -70,6 +70,13 @@
   .note { font-size:11.5px; color:var(--dim); line-height:1.5; margin-top:8px; }
   .tag { display:inline-block; font-size:10px; padding:1px 7px; border-radius:20px; border:1px solid var(--line); color:var(--dim); margin-left:6px; vertical-align:2px; }
   .tag.real { color:#4be3a2; border-color:rgba(75,227,162,.4); }
+  .tag.off { color:#ffb347; border-color:rgba(255,179,71,.4); }
+  .tag.syn { color:#b48cff; border-color:rgba(180,140,255,.4); }
+  .stat .v.na { font-size:10px; color:var(--warn); white-space:normal; line-height:1.35; }
+  /* ---- honesty banner + capability chips (issue #21) ---- */
+  #atlas-banner { font-size:11px; color:var(--warn); border:1px solid rgba(255,179,71,.35); border-radius:8px; padding:3px 9px; background:rgba(255,179,71,.07); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:560px; }
+  #cap-chips { display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }
+  #cap-chips .tag { margin-left:0; }
   /* ---- turn buffer ---- */
   #buf-active { font-family:var(--mono); font-size:12.5px; color:var(--acc); margin-bottom:8px; }
   .turn-row { display:flex; align-items:center; gap:8px; padding:6px 8px; border-left:3px solid #4be3a2; background:rgba(255,255,255,.03); border-radius:0 8px 8px 0; margin-bottom:5px; }
@@ -103,7 +110,7 @@
     <div id="agent-chip">
       <span class="ic">💬</span>
       <div style="flex:1">
-        <span class="tx" id="agent-tx"><b>This conversation:</b> waiting for strata activity…</span>
+        <span class="tx" id="agent-tx"><b>Engine requests:</b> waiting for engine activity…</span>
         <div id="agent-prog"></div>
       </div>
       <button class="ghost" id="agent-view" type="button" title="Load the latest agent turn into the atlas (real lifecycle numbers, placeholder content)">▶ view</button>
@@ -134,7 +141,7 @@
     </section>
 
     <section class="panel">
-      <h2>Turn buffer <span class="tag real">real tokens · top-k logprobs</span></h2>
+      <h2>Turn buffer <span class="tag real" id="buf-tag">real tokens · top-k logprobs</span></h2>
       <div id="buf-active">Buffer empty. Send a prompt above to capture your first turn.</div>
       <div id="buf-turns"></div>
       <div style="display:flex;gap:8px;margin-top:8px;align-items:center;flex-wrap:wrap">
@@ -145,7 +152,7 @@
     </section>
 
     <section class="panel">
-      <h2>Token decision ladder <span class="tag real">actual logits → softmax</span></h2>
+      <h2>Token decision ladder <span class="tag real" id="ladder-tag">actual logits → softmax</span></h2>
       <div id="ladder"><div class="note">Nothing generated yet — every bar is a probability the model actually computed on this GPU.</div></div>
       <div id="transcript"></div>
     </section>
@@ -164,17 +171,18 @@
     </section>
 
     <section class="panel">
-      <h2>Live work feed <span class="tag real">every request hitting this engine</span></h2>
+      <h2>Live work feed <span class="tag real">requests the engine exports history for</span></h2>
       <div id="feed"><div class="note">Watching strata's request log…</div></div>
     </section>
 
     <section class="panel">
       <h2>What you're seeing — honest labels</h2>
       <div class="note">
-        <b style="color:#4be3a2">ACTUAL (measured on this GPU):</b> token IDs and top-k probabilities for turns captured through this page's bridge; request lifecycle numbers (token counts, tok/s) for ALL requests including this chat.<br><br>
+        <b style="color:#4be3a2">ACTUAL (measured on this GPU):</b> token IDs and top-k probabilities for turns captured through this page's bridge; request lifecycle numbers (token counts, tok/s) for every request the engine exports history for.<br><br>
         <b style="color:#ffb347">INTERPRETATION (synthetic stand-in):</b> tensor internals in the atlas replay — attention deltas, activations, expert routing. Strata is a closed binary that exports none of these; the viewer needs per-step tensors, so they are filled with deterministic seeded noise keyed on the real token text.<br><br>
-        <b style="color:#7dd3fc">THIS CHAT:</b> strata exports no text/tokens for requests that bypass the bridge, so agent turns appear as REAL lifecycle numbers (tokens, speed) with placeholder content.
+        <b style="color:#7dd3fc">ATTRIBUTION:</b> the engine does not say who sent a request. Requests that bypass this bridge appear as “external request” rows with no conversation identity — nothing on this page can attribute them to any specific chat or operator.
       </div>
+      <div id="cap-chips"></div>
       <div id="log"></div>
     </section>
   </aside>
@@ -183,8 +191,9 @@
     <div id="atlas-topbar">
       <span class="ttl">NEURAL ATLAS · LIVE</span>
       <span class="st" id="atlas-status">loading explorer… (first load ≈ 24 MB, one time)</span>
+      <span id="atlas-banner" title="Reference-view honesty banner">Qwen4 architecture reference — fixed reference view; tensor internals are synthetic, not exported by the engine. Loaded model: <span id="banner-model">unknown</span></span>
       <button class="ghost" id="atlas-replay-last" type="button">⟳ newest turn</button>
-      <button class="ghost" id="atlas-agent" type="button">💬 this conversation</button>
+      <button class="ghost" id="atlas-agent" type="button">💬 engine requests</button>
       <button class="ghost" id="atlas-full" type="button">⛶ full screen</button>
     </div>
     <iframe id="atlas-frame" src="atlas/index.html?chat=1"></iframe>
@@ -203,14 +212,30 @@ let lastAgentEvent = null;
 let lastCaptureId = null;
 let pendingAutoReplay = null; // buffered turn id waiting for a free atlas slot
 
+// ---- privacy/gating state (bridge REALTIME_KEY contract) ----
+let streamEs = null;      // current EventSource (reconnectable, carries ?key= when unlocked)
+let streamKey = '';       // key the current SSE connection was opened with
+let lockedFlag = false;   // true after a 401 until re-unlocked
+let gateOpen = false;     // mirrors setGate()
+let logprobsOff = false;  // sys.capabilities.logprobs === false -> text-only engine
+
 // ---- SSE connection ----
 // One malformed frame must not kill event handling: every JSON-parsing listener
 // goes through this guarded dispatcher.
 function sseHandler(fn) { return e => { try { fn(JSON.parse(e.data)); } catch {} }; }
+// EventSource cannot set headers — the key rides in the query string instead.
+// Native auto-reconnect replays the original URL (query included), so the key survives reconnects.
+function sseUrl() {
+  const k = sessionStorage.getItem('rt-key') || '';
+  return 'events' + (k ? '?key=' + encodeURIComponent(k) : '');
+}
 function connect() {
-  const es = new EventSource('events');
-  es.onopen = () => { $('dot').classList.remove('off'); $('connstate').textContent = 'live'; };
-  es.onerror = () => { $('dot').classList.add('off'); $('connstate').textContent = 'reconnecting…'; };
+  if (streamEs) { try { streamEs.close(); } catch {} }
+  streamKey = sessionStorage.getItem('rt-key') || '';
+  const es = new EventSource(sseUrl());
+  streamEs = es;
+  es.onopen = () => { if (lockedFlag) return; $('dot').classList.remove('off'); $('connstate').textContent = 'live'; };
+  es.onerror = () => { if (lockedFlag) return; $('dot').classList.add('off'); $('connstate').textContent = 'reconnecting…'; };
   es.addEventListener('sys', sseHandler(renderSys));
   es.addEventListener('tok', sseHandler(renderTok));
   es.addEventListener('buffer', sseHandler(onBuffer));
@@ -233,6 +258,46 @@ function connect() {
   });
 }
 
+// ---- authenticated fetch helper (privacy contract) ----
+// When the bridge has REALTIME_KEY, GET /buffer, DELETE /buffer, GET /recording,
+// GET /feed and GET /model require x-realtime-key. This helper attaches the stored
+// key; ANY 401 clears the stored key, returns the page to the unlock state
+// ('locked — re-enter key') and never retries automatically.
+function authFetch(url, opts) {
+  const o = opts || {};
+  const h = new Headers(o.headers || {});
+  const k = sessionStorage.getItem('rt-key');
+  if (k && !h.has('x-realtime-key')) h.set('x-realtime-key', k);
+  return fetch(url, Object.assign({}, o, { headers: h })).then(rr => { if (rr.status === 401) onLocked(); return rr; });
+}
+function onLocked() {
+  const already = !gateOpen;
+  sessionStorage.removeItem('rt-key');
+  lockedFlag = true;
+  setGate(false);                      // reuse the existing unlock-flow visuals
+  $('pw').value = '';
+  $('dot').classList.add('off');
+  $('connstate').textContent = 'locked — re-enter key';
+  // Graceful degradation: system panels still run from anonymous 'sys'/'live' events;
+  // private features explain what unlocking restores.
+  $('buf-active').textContent = '🔒 unlock to see live tokens/history';
+  $('feed').innerHTML = '<div class="note">🔒 unlock to see the live work feed.</div>';
+  if (!already) logline('🔒 locked — bridge rejected the key (HTTP 401); re-enter your key below');
+}
+// Reopen the SSE stream whenever the stored key changed (so private events arrive once unlocked).
+function syncStreamKey() {
+  const k = sessionStorage.getItem('rt-key') || '';
+  if (k !== streamKey) connect();
+}
+// Compact capability chips driven by real data (issue #21).
+function setChip(name, state, cls) {
+  const box = $('cap-chips'); if (!box) return;
+  let el = box.querySelector('[data-cap="' + name + '"]');
+  if (!el) { el = document.createElement('span'); el.dataset.cap = name; box.appendChild(el); }
+  el.className = 'tag' + (cls ? ' ' + cls : '');
+  el.textContent = name + ': ' + state;
+}
+
 function fmt(n){ n = Number(n); if (!Number.isFinite(n)) return '—'; return n>=1e9?(n/1e9).toFixed(1)+'G':n>=1e6?(n/1e6).toFixed(1)+'M':(n/1e3).toFixed(0)+'k'; }
 
 // Engine identity comes from the bridge (strata telemetry probe, else the engine's
@@ -248,16 +313,25 @@ function setEngineBadge(key) {
   // The agent chip promise depends on what this engine exports per-request.
   if (!lastAgentEvent) {
     const label = esc(ENGINE_LABELS[key] || base); // key-derived: never interpolate raw into innerHTML
-    if (key === 'strata' || lastLifecycle) $('agent-tx').innerHTML = '<b>This conversation:</b> waiting for ' + label + ' activity…';
-    else $('agent-tx').innerHTML = '<b>This conversation:</b> ' + label + ' does not export per-request lifecycle — only aggregate counters (totals below, rows in feed)';
+    if (key === 'strata' || lastLifecycle) $('agent-tx').innerHTML = '<b>Engine requests:</b> waiting for ' + label + ' lifecycle activity…';
+    else $('agent-tx').innerHTML = '<b>Engine requests:</b> ' + label + ' does not export per-request lifecycle — only aggregate counters (totals below, rows in feed)';
   }
 }
 
 function renderSys(t) {
   lastLifecycle = !!t.lifecycle;
+  setChip('lifecycle', lastLifecycle ? 'live' : 'unavailable', lastLifecycle ? 'real' : 'off');
+  if (t.capabilities && t.capabilities.logprobs === false) setLogprobsOff();
+  // Graceful degradation: honest 'unavailable (<reason>)' instead of fabricated zeros.
+  const devProbeBad = !!(t.devices_probe && t.devices_probe.backend === 'none');
+  const ramBad = !!(t.ramProbe && t.ramProbe.supported === false);
   setEngineBadge(t.engine);
-  const dev = t.devices?.[0];
-  if (dev) {
+  const dev = devProbeBad ? null : t.devices?.[0];
+  if (devProbeBad) {
+    $('gpu-util').classList.add('na'); $('gpu-util').textContent = 'unavailable (no device probe)'; $('gpu-util-bar').style.width = '0%';
+    $('gpu-tp').classList.add('na'); $('gpu-tp').textContent = 'unavailable (no device probe)'; $('gpu-pw-bar').style.width = '0%';
+    $('vram').classList.add('na'); $('vram').textContent = 'unavailable (no device probe)'; $('vram-bar').style.width = '0%';
+  } else if (dev) {
     $('gpu-util').textContent = dev.util + '%';
     $('gpu-util-bar').style.width = dev.util + '%';
     $('gpu-tp').textContent = dev.temp + '°C · ' + Math.round(dev.power||0) + '/' + Math.round(dev.power_limit||0) + 'W';
@@ -265,7 +339,8 @@ function renderSys(t) {
     $('vram').textContent = (dev.mem_used != null ? fmt(dev.mem_used) : '—') + ' / ' + (dev.mem_total ? fmt(dev.mem_total) : '—');
     $('vram-bar').style.width = (dev.mem_total ? Math.max(0, Math.min(100, 100*dev.mem_used/dev.mem_total)) : 0) + '%';
   }
-  if (t.ram) { $('ram').textContent = (t.ram.used != null ? fmt(t.ram.used) : '—') + ' / ' + (t.ram.total ? fmt(t.ram.total) : '—'); $('ram-bar').style.width = (t.ram.total ? Math.max(0, Math.min(100, 100*t.ram.used/t.ram.total)) : 0)+'%'; }
+  if (ramBad) { $('ram').classList.add('na'); $('ram').textContent = 'unavailable (ram probe unsupported)'; $('ram-bar').style.width = '0%'; }
+  else if (t.ram) { $('ram').textContent = (t.ram.used != null ? fmt(t.ram.used) : '—') + ' / ' + (t.ram.total ? fmt(t.ram.total) : '—'); $('ram-bar').style.width = (t.ram.total ? Math.max(0, Math.min(100, 100*t.ram.used/t.ram.total)) : 0)+'%'; }
   if (t.work) $('work').textContent = t.work.active + ' / ' + t.work.queued;
   if (t.totals) $('toks').textContent = fmt(t.totals.output_tokens||0);
   // model line comes from /model (exact file + quant); telemetry only as fallback when unset
@@ -305,7 +380,8 @@ function onAgentEvent(ev) {
     while (agentFinished.length > 8) agentFinished.pop();
   }
   const speed = ev.decode_ms ? ((ev.output_tokens/(ev.decode_ms/1000))).toFixed(1) + ' tok/s' : '';
-  $('agent-tx').innerHTML = '<b>This conversation:</b> ' + fmt(ev.prompt_tokens) + '-token prompt · generated <b>' + (Number(ev.output_tokens)||0) + '</b> tokens'
+  // Neutral framing: the engine gives lifecycle numbers, not a conversation identity.
+  $('agent-tx').innerHTML = '<b>Engine request:</b> ' + fmt(ev.prompt_tokens) + '-token prompt · generated <b>' + (Number(ev.output_tokens)||0) + '</b> tokens'
     + (speed ? ' at <b>' + speed + '</b>' : '') + ' · ' + esc(ago(ev.at)) + (ev.state === 'running' ? ' · <span style="color:#ffb347">running…</span>' : ' · done');
   if (ev.state === 'done' && !agentTurnSeen.has(ev.id)) {
     agentTurnSeen.add(ev.id);
@@ -352,31 +428,60 @@ async function replayAgentLive(silent) {
   if (atlasLoading) return;
   atlasLoading = true;
   const frame = $('atlas-frame');
-  $('atlas-status').textContent = 'loading this conversation’s agent turn — real lifecycle numbers from telemetry, content placeholders…';
+  $('atlas-status').textContent = 'loading engine activity — real lifecycle numbers from telemetry, content placeholders…';
   try {
     await waitForFrame(frame, 30000);
-    const rr = await fetch('agent-live');
+    const rr = await authFetch('agent-live');
     if (!rr.ok) throw new Error((await rr.json().catch(() => ({}))).error || rr.status);
-    const recording = await rr.json();
-    if (!recording.count) {
-      // Engine without per-request export (Limbo etc.): show the honest note, don't fake a recording.
-      $('atlas-status').textContent = recording.note || 'this engine exports no per-request lifecycle for non-proxy traffic';
-      logline('💬 ' + (recording.note || 'no per-request export from this engine'));
+    const rec = await rr.json();
+    if (rec.note) {
+      // Honest note, displayed VERBATIM (textContent = safely escaped).
+      $('atlas-status').textContent = String(rec.note);
+      logline('💬 ' + String(rec.note));
       return;
     }
-    frame.contentWindow.postMessage({ type: 'atlas-recording', recording, title: 'This conversation · agent turn' }, window.location.origin);
-    $('atlas-status').textContent = 'THIS CONVERSATION · ' + recording.count + ' steps — REAL token counts/speed from ' + (ENGINE_LABELS[currentEngine] || currentEngine || 'engine') + ' telemetry; step content is placeholder (non-proxy traffic exports no text)';
-    logline('💬 loaded this conversation into atlas (' + recording.count + ' steps' + (silent ? ', auto' : '') + ')');
+    if (Array.isArray(rec.rows)) {
+      renderAgentRows(rec.rows); // lifecycle-only rows, unattributed traffic labelled honestly
+      return;
+    }
+    if (!rec.count) {
+      // Engine without per-request export (Limbo etc.): show the honest note, don't fake a recording.
+      $('atlas-status').textContent = 'this engine exports no per-request lifecycle for non-proxy traffic';
+      logline('💬 no per-request export from this engine');
+      return;
+    }
+    frame.contentWindow.postMessage({ type: 'atlas-recording', recording: rec, title: 'Engine activity · agent turn' }, window.location.origin);
+    $('atlas-status').textContent = 'ENGINE ACTIVITY · ' + rec.count + ' steps — REAL token counts/speed from ' + (ENGINE_LABELS[currentEngine] || currentEngine || 'engine') + ' telemetry; step content is placeholder (non-proxy traffic exports no text)';
+    logline('💬 loaded engine activity into atlas (' + rec.count + ' steps' + (silent ? ', auto' : '') + ')');
   } catch (e) {
     $('atlas-status').textContent = 'agent-live failed: ' + e.message;
     logline('✗ agent-live error: ' + e.message);
   } finally { atlasLoading = false; }
+}
+// Lifecycle-only rows from /agent-live: never imply we know WHO sent a request.
+function renderAgentRows(rows) {
+  const box = $('agent-prog');
+  let html = '';
+  for (const r of (rows || []).slice(0, 8)) {
+    const lbl = r.src === 'external' ? 'external (unattributed)' : r.src === 'atlas' ? 'atlas page' : 'other';
+    const speed = r.decode_ms ? ((r.output_tokens / (r.decode_ms/1000)).toFixed(1) + ' t/s') : '';
+    html += '<div class="arow">● ' + esc(lbl)
+      + (r.prompt_tokens != null ? ' · prompt ' + fmt(r.prompt_tokens) : '')
+      + ' · ' + fmt(r.output_tokens || 0) + ' out' + (speed ? ' · ' + speed : '')
+      + (r.time ? ' · ' + esc(ago(r.time)) : '') + '</div>';
+  }
+  box.innerHTML = html || '<div class="arow">no recent engine requests visible</div>';
+  $('atlas-status').textContent = (rows || []).length
+    ? 'engine activity · ' + rows.length + ' recent request(s) — lifecycle numbers only; requests are not attributed to any conversation'
+    : 'no recent engine requests visible';
+  logline('💬 engine activity rows rendered (' + (rows || []).length + ')');
 }
 $('agent-view').addEventListener('click', () => replayAgentLive(false));
 $('atlas-agent').addEventListener('click', () => replayAgentLive(false));
 
 function renderTok(ev) {
   if (!ev.tokens?.length) return;
+  setChip('token stream', 'live', 'real'); // chip appears on the FIRST tok event
   const row = document.createElement('div');
   row.className = 'tok-row' + (ev.channel === 'thinking' ? ' think' : '');
   const best = ev.tokens[0];
@@ -385,22 +490,28 @@ function renderTok(ev) {
   label.textContent = String(best.tok ?? '').replace(/ /g, '␣').slice(0, 12);
   row.appendChild(label);
 
-  const bars = document.createElement('div');
-  bars.className = 'bar-wrap';
-  const top = best.top?.length ? best.top : [{tok:best.tok,p:best.p}];
-  top.slice(0,4).forEach((x,i) => {
-    const b = document.createElement('div');
-    b.className = 'bar' + (i ? ' alt' : '');
-    b.style.width = Math.max(1.5, Math.min(100, x.p*100)) + '%';
-    bars.appendChild(b);
-  });
-  row.appendChild(bars);
+  // top-k probability chip: 'live' only when the tok payload carries a numeric p
+  const hasP = Number.isFinite(Number(best.p));
+  const pk = hasP && !logprobsOff;
+  setChip('top-k probs', pk ? 'live' : 'unavailable', pk ? 'real' : 'off');
+  if (!logprobsOff) {
+    const bars = document.createElement('div');
+    bars.className = 'bar-wrap';
+    const top = best.top?.length ? best.top : [{tok:best.tok,p:best.p}];
+    top.slice(0,4).forEach((x,i) => {
+      const b = document.createElement('div');
+      b.className = 'bar' + (i ? ' alt' : '');
+      b.style.width = Math.max(1.5, Math.min(100, x.p*100)) + '%';
+      bars.appendChild(b);
+    });
+    row.appendChild(bars);
 
-  const info = document.createElement('div');
-  info.className = 'pct';
-  const runnerUp = top[1];
-  info.textContent = (Number(best.p)*100).toFixed(1) + '%' + (runnerUp ? ' vs ' + String(runnerUp.tok || '').slice(0,8) : '');
-  row.appendChild(info);
+    const info = document.createElement('div');
+    info.className = 'pct';
+    const runnerUp = top[1];
+    info.textContent = (Number(best.p)*100).toFixed(1) + '%' + (runnerUp ? ' vs ' + String(runnerUp.tok || '').slice(0,8) : '');
+    row.appendChild(info);
+  }
 
   const ladder = $('ladder') || document.getElementById('ladder');
   if (ladder) {
@@ -455,7 +566,7 @@ function renderBuffer(s) {
   if (s.capturing) {
     activeEl.textContent = '● capturing turn #' + s.active.id + ' — “' + (s.active.preview || '').slice(0,80) + '” · ' + genCount + ' tokens so far…';
   } else if (!s.turns.length) {
-    activeEl.textContent = 'Buffer holds ONLY turns sent from this page (the prompt box above). Turns from other clients — like the agent chat behind you — never enter the buffer; they appear as REAL lifecycle rows in the Live work feed and the 💬 chip above.';
+    activeEl.textContent = 'Buffer holds ONLY turns sent from this page (the prompt box above). Requests from other clients never enter the buffer — they appear as unattributed lifecycle rows in the Live work feed.';
   } else {
     activeEl.textContent = 'Ready — ' + s.turns.length + ' page-turn(s) sealed. Newest replays in the atlas panel below. (Only prompts sent HERE are captured.)';
   }
@@ -483,6 +594,23 @@ function renderBuffer(s) {
 function esc(s){ return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 function onBuffer(s) { renderBuffer(s); }
 
+// Engine reports no logprobs (sys.capabilities.logprobs === false): swap the
+// probability UI for an honest text-only note instead of drawing fake bars.
+function setLogprobsOff() {
+  if (logprobsOff) return;
+  logprobsOff = true;
+  const lt = $('ladder-tag'); if (lt) { lt.textContent = 'text-only (engine has no logprobs)'; lt.classList.remove('real'); lt.classList.add('off'); }
+  const bt = $('buf-tag'); if (bt) { bt.textContent = 'real tokens · text-only'; bt.classList.remove('real'); bt.classList.add('off'); }
+  const lad = $('ladder');
+  if (lad && !lad.querySelector('.lp-note')) {
+    const n = document.createElement('div');
+    n.className = 'note lp-note';
+    n.textContent = 'text-only (engine has no logprobs) — token identities stream without probability bars';
+    lad.prepend(n);
+  }
+  setChip('top-k probs', 'unavailable', 'off');
+}
+
 // ---- fullscreen toggle (same iframe, no reload) ----
 function setFull(on) {
   fullMode = on;
@@ -509,7 +637,8 @@ async function replayTurn(id, silent) {
   $('atlas-status').textContent = 'building recording of turn #' + id + ' from captured tokens…';
   try {
     await waitForFrame(frame, 30000);
-    const rr = await fetch('recording?turn=' + id);
+    const rr = await authFetch('recording?turn=' + id);
+    if (rr.status === 401) { $('atlas-status').textContent = 'locked — re-enter key'; return; }
     if (!rr.ok) throw new Error((await rr.json().catch(() => ({}))).error || rr.status);
     const recording = await rr.json();
     frame.contentWindow.postMessage({ type: 'atlas-recording', recording, title: 'Turn #' + id + ' · captured live' }, window.location.origin);
@@ -524,13 +653,19 @@ async function replayTurn(id, silent) {
 }
 
 $('buf-clear').addEventListener('click', async () => {
-  try { await fetch('buffer', { method:'DELETE' }); logline('■ buffer cleared'); } catch (e) { logline('✗ clear failed: ' + e.message); }
+  try {
+    const rr = await authFetch('buffer', { method:'DELETE' });
+    if (rr.status === 401) { logline('✗ clear failed — locked, re-enter your key'); return; }
+    logline('■ buffer cleared');
+  } catch (e) { logline('✗ clear failed: ' + e.message); }
 });
 
 // ---- live work feed ----
+// Issue #17: the bridge no longer attributes big-prompt requests to "this chat".
+// Rows that did NOT come through this page's proxy are simply unattributed traffic.
 const SRC_META = {
-  agent:    { label: 'this chat', color: '#7dd3fc', icon: '💬' },
   atlas:    { label: 'atlas page', color: '#86efac', icon: '🖥' },
+  external: { label: 'external request', color: '#94a3b8', icon: '·' },
   other:    { label: 'other', color: '#94a3b8', icon: '·' },
 };
 function renderFeed(rows){
@@ -542,7 +677,7 @@ function renderFeed(rows){
     const speed = r.decode_ms ? ((r.output_tokens / (r.decode_ms/1000))).toFixed(1) : '–';
     html += '<div style="display:flex;align-items:center;gap:8px;padding:5px 7px;border-left:3px solid ' + m.color + ';background:rgba(255,255,255,.03);border-radius:0 8px 8px 0;margin-bottom:4px">'
       + '<span style="font-size:13px">' + m.icon + '</span>'
-      + '<span style="color:' + m.color + ';font-weight:600;font-size:11.5px;min-width:76px">' + m.label + '</span>'
+      + '<span style="color:' + m.color + ';font-weight:600;font-size:11.5px;min-width:112px">' + m.label + '</span>'
       + '<span style="flex:1;color:#cbd5e1;font-size:11.5px">'
       + fmt(r.output_tokens||0) + ' tok · prompt ' + fmt(r.prompt_tokens||0)
       + (r.reused ? ' (' + fmt(r.reused) + ' cached)' : '')
@@ -554,16 +689,18 @@ function renderFeed(rows){
 }
 // Poll health: consecutive failures surface as a visible offline state instead of silence.
 let pollFailCount = 0;
-function pollHealthy(){ if (pollFailCount) { pollFailCount = 0; $('dot').classList.remove('off'); $('connstate').textContent = 'live'; } }
+function pollHealthy(){ if (lockedFlag) return; if (pollFailCount) { pollFailCount = 0; $('dot').classList.remove('off'); $('connstate').textContent = 'live'; } }
 function pollStale(){ pollFailCount++; if (pollFailCount >= 3) { $('dot').classList.add('off'); $('connstate').textContent = 'offline — retrying'; } }
-async function pollFeed(){ try { const rr = await fetch('feed'); if (!rr.ok) throw new Error('HTTP ' + rr.status); pollHealthy(); renderFeed((await rr.json()).rows); } catch { pollStale(); } }
+async function pollFeed(){ try { const rr = await authFetch('feed'); if (rr.status === 401) return; if (!rr.ok) throw new Error('HTTP ' + rr.status); pollHealthy(); renderFeed((await rr.json()).rows); } catch { pollStale(); } }
 setInterval(pollFeed, 2000); pollFeed();
-async function pollBuffer(){ try { const rr = await fetch('buffer'); if (!rr.ok) throw new Error('HTTP ' + rr.status); pollHealthy(); renderBuffer(await rr.json()); } catch { pollStale(); } }
+async function pollBuffer(){ try { const rr = await authFetch('buffer'); if (rr.status === 401) return; if (!rr.ok) throw new Error('HTTP ' + rr.status); pollHealthy(); renderBuffer(await rr.json()); } catch { pollStale(); } }
 setInterval(pollBuffer, 4000); pollBuffer();
 
 // ---- submit ----
 // ---- password gate: prompt stays locked until the bridge key checks out ----
 function setGate(unlocked) {
+  gateOpen = !!unlocked;
+  if (unlocked) lockedFlag = false;
   $('prompt').disabled = !unlocked;
   $('go').disabled = !unlocked;
   $('gate-note').innerHTML = unlocked
@@ -576,7 +713,7 @@ async function unlock(k) {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const rr = await fetch('auth', { headers: { 'x-realtime-key': k }, signal: AbortSignal.timeout(8000) });
-      if (rr.ok) { sessionStorage.setItem('rt-key', k); setGate(true); logline('🔓 bridge unlocked — prompt window open'); $('unlock').disabled = false; return; }
+      if (rr.ok) { sessionStorage.setItem('rt-key', k); setGate(true); syncStreamKey(); logline('🔓 bridge unlocked — prompt window open'); $('unlock').disabled = false; return; }
       if (rr.status === 401) { sessionStorage.removeItem('rt-key'); setGate(false); $('pw').value = ''; logline('✗ wrong bridge password — still locked'); $('unlock').disabled = false; return; }
     } catch {} // transient (portal can be slow on first hit): retry below
     await new Promise(r => setTimeout(r, 700));
@@ -589,7 +726,7 @@ $('pw').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDef
 (async () => { // restore a key already accepted this tab, without asking again
   const k = sessionStorage.getItem('rt-key');
   if (!k) return;
-  try { const rr = await fetch('auth', { headers: { 'x-realtime-key': k } }); if (rr.ok) { $('pw').value = k; setGate(true); } else sessionStorage.removeItem('rt-key'); } catch {}
+  try { const rr = await fetch('auth', { headers: { 'x-realtime-key': k } }); if (rr.ok) { $('pw').value = k; setGate(true); syncStreamKey(); } else sessionStorage.removeItem('rt-key'); } catch {}
 })();
 
 $('form').addEventListener('submit', async e => {
@@ -599,13 +736,14 @@ $('form').addEventListener('submit', async e => {
   $('go').disabled = true;
   logline('→ sending prompt (' + p.length + ' chars) — fresh capture starts');
   try {
-    const rr = await fetch('chat', { method:'POST', headers:{'Content-Type':'application/json','x-realtime-key':k}, body: JSON.stringify({ messages:[{role:'user',content:p}], max_tokens:160 }) });
-    if (rr.status === 401) { sessionStorage.removeItem('rt-key'); setGate(false); logline('✗ bridge password required or wrong — page re-locked'); }
+    const rr = await authFetch('chat', { method:'POST', headers:{'Content-Type':'application/json', ...(k ? {'x-realtime-key':k} : {})}, body: JSON.stringify({ messages:[{role:'user',content:p}], max_tokens:160 }) });
+    if (rr.status === 401) { /* onLocked() already ran: key cleared, unlock state restored */ }
     else if (!rr.ok) {
       let msg = ''; try { msg = (await rr.json()).error || ''; } catch {}
       logline('✗ chat not accepted (HTTP ' + rr.status + (msg ? ': ' + esc(msg) : '') + ') — nothing sent, retry');
     } else {
       if (k) sessionStorage.setItem('rt-key', k); // key remembered ONLY once the bridge accepted the request (2xx)
+      syncStreamKey(); // reopen SSE with ?key= so private events (tok/buffer/chat_*) arrive
       // Optimistic busy state: if the chat_start SSE event is dropped, the UI still shows capturing.
       $('atlas-stage').classList.add('capturing');
       if (!atlasLoading) $('atlas-status').textContent = '● capturing — prompt accepted, waiting for first token…';
@@ -617,9 +755,12 @@ $('form').addEventListener('submit', async e => {
 
 // Exact loaded model + quant, straight from the LIVE engine's /props (bridge merges
 // the launch config only for fields the engine does not state itself).
+// Authenticated per the privacy contract; the live alias also feeds the atlas banner.
 (async () => {
   try {
-    const m = await (await fetch('model')).json();
+    const mr = await authFetch('model');
+    if (mr.status === 401) { $('banner-model').textContent = 'locked'; return; }
+    const m = await mr.json();
     const parts = [m.alias || m.model_name || 'unknown'];
     if (m.quant) parts.push(m.quant);
     if (m.max_context) parts.push('ctx ' + Math.round(m.max_context / 1000) + 'k');
@@ -629,9 +770,11 @@ $('form').addEventListener('submit', async e => {
     el.dataset.rich = '1';
     if (m.model_path) el.title = m.model_path; // hover: the exact file actually loaded
     el.innerHTML = '<b>Loaded model:</b> ' + esc(parts.join(' · ')) + (m.arch ? '<br><span style="color:#64748b">' + esc(m.arch) + '</span>' : '');
+    $('banner-model').textContent = String(m.alias || m.model_name || 'unknown'); // textContent: safe
   } catch {}
 })();
 
+setChip('architecture tensors', 'synthetic', 'syn'); // always true: tensors are never exported
 connect();
 </script>
 </body>

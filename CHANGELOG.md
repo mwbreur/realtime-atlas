@@ -2,6 +2,81 @@
 
 All notable changes to this project are documented here. Format follows Keep a Changelog.
 
+## [1.1.0] - 2026-12-31
+
+Privacy hardening, honest telemetry, reproducible CI and release packaging. Every item was
+verified by execution before shipping; both test suites run without a live engine and the
+workflow contains no secret literals (test keys are generated at runtime from `$RANDOM`).
+
+### Security & privacy
+- **Private-data gating (#1)**: when `REALTIME_KEY` is set, `POST /chat`, `GET`/`DELETE
+  /buffer`, `GET /recording`, `GET /feed` and `GET /model` require the key (timing-safe);
+  SSE `/events` stays anonymously connectable but private event types (`tok`, `buffer`,
+  `chat_start`, `chat_end`, `agent`, `agent_progress`, `agent_event`) reach ONLY connections
+  authenticated at connect time — anonymous clients see `sys`/`live`/heartbeat only.
+- **Localhost default + fail-closed bind (#2)**: `BRIDGE_BIND` now defaults to `127.0.0.1`;
+  a non-loopback bind without a key refuses to start unless `ATLAS_INSECURE_EXPOSE=1` is
+  explicitly set (documented escape hatch).
+- **Origin gate (#16)**: `ALLOWED_ORIGINS` allowlist rejects state-changing/private GETs
+  from foreign origins with 403 BEFORE auth (DNS-rebinding hardening for reverse proxies).
+- **Upstream bearer passthrough (#22)**: `UPSTREAM_API_KEY` (alias `STRATA_API_KEY`) adds
+  `Authorization: Bearer …` to all upstream calls; never logged or echoed.
+
+### Telemetry correctness & honesty
+- **Request-ID normalization + per-request correlation (#3/#6)**: canonical `normId`
+  (`String(id).trim()`) everywhere; transient `pending:<turn>` promoted to the real
+  `chatcmpl-…` id on first chunk; stale entries pruned (>300 s).
+- **Honest adapters (#7)**: `openai-generic` fallback with probe-latched capabilities
+  (`props`/`slots`/`metrics`), additive `adapter{name, probes}` info in every `sys` frame;
+  identity claimed only from positive evidence.
+- **Cross-platform probes with honest unavailability (#18)**: `devices_probe`
+  (`backend` + `reason`: `binary_missing`/`exec_failed`/`parse`) and `ram_probe`
+  (`supported`/`platform`) surfaced in the sys payload — nvidia-smi → rocm-smi chain.
+- **Prompt-size heuristic removed (#17)**: feed rows attributed by in-flight correlation
+  only (`atlas` vs `external`); no synthetic "this conversation" ownership claims.
+- **Logprobs-optional degradation (#5)**: one safe retry without logprob fields before any
+  output is sent; `capabilities.logprobs` flips false; logprobs-less turns stream fine but
+  report `buildable:false`.
+- **Chat schema coercion (#15)**: `messages` validated as non-empty object array;
+  `max_tokens` clamped 1..1024 (default 256), `top_logprobs` 1..20, `temperature` 0..2.
+- **Machine-specific launch default removed (#24)**: `STRATA_LAUNCH` optional via env only;
+  everything else derives from live `/props`.
+
+### Robustness & operations
+- **Poll overlap guard (#8)**: non-reentrant telemetry poller protecting seq watermarks
+  (note: landed in v1.0.1; listed here for traceability).
+- **Capture byte budgets + accounting fix (#9)**: `RAW_CAP` 4096/turn, `TOTAL_RAW_BUDGET`
+  64 MiB, `TURN_CAP` 4 sealed turns, 48 MiB built-recording cache eviction; seal-turn size
+  computed before flipping `sealed` (bug found by the new e2e suite).
+- **Liveness vs readiness split (#19)**: `/health` = `{ok, uptime_s, engine, version}` with
+  no upstream URL ever echoed; `/status` = readiness with `last_error` category strings
+  only (`timeout`/`refused`/`http_*`/`parse`).
+- **Graceful shutdown + request budgets (#20)**: SIGINT/SIGTERM drain (503 while draining,
+  poller stopped, SSE ended, tracked upstream aborts, bounded 5 s exit); explicit
+  `requestTimeout` 60 s / `headersTimeout` 15 s.
+- **ETag/304 + gzip (#11)**: weak ETags on static responses, 304 on `If-None-Match`, gzip
+  for text-ish payloads >4 KB; atlas/assets get short public cache.
+- **Reference banner + capability chips (#21)**: viewer honesty banner ("Qwen4 architecture
+  reference — fixed reference view; tensor internals are synthetic") and chips driven by
+  real probe data.
+
+### Limbo patch corrections (#10 + #23)
+- Rebased, validated patch pinned to base commit `d952b67` (see `patches/README.md`):
+  `first_token` recorded when the first token is ACTUALLY sampled (not at `decoding=true`),
+  finished rows export `prompt_ms`/`decode_ms`, failed/aborted rows are recorded, and the
+  snapshot carries the `first_seq`/`last_seq` backlog window.
+
+### Docs, tests & releases
+- **Telemetry contract doc (#12)**: `docs/telemetry-contract.md` — normative v1 wire
+  contract (SSE event classes, sys fields, REST table, auth model, privacy levels,
+  capability negotiation, runtime budgets).
+- **Mock-engine e2e in CI (#4)**: `tests/mock-engine.mjs` + `tests/e2e.sh` exercise live
+  streaming chat, SSE privacy, turn buffer, recording build and negative auth paths with
+  zero dependencies; CI matrix extended to Node 18/20/22 and gains an e2e step.
+- **Packaging (#13)**: `scripts/package.sh` stages the shippable tree into
+  `dist-staging/realtime-atlas-$VERSION/` and emits tarball + `sha256sums.txt`; new CI
+  `package` job uploads both as the `realtime-atlas-dist` artifact.
+
 ## [1.0.1] - 2026-12-31
 
 Security & robustness hardening after a full bug-hunt pass (all findings verified by

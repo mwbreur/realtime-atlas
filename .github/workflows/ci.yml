@@ -8,16 +8,22 @@ on:
 jobs:
   smoke:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['18', '20', '22']
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: ${{ matrix.node-version }}
 
       - name: Syntax check all JS
         run: |
           node --check bridge.mjs
           node --check lib/recording.mjs
+          node --check tests/mock-engine.mjs
 
       - name: Static asset sanity
         run: |
@@ -25,29 +31,38 @@ jobs:
           test -s atlas/index.html
           grep -q 'atlas/index.html' index.html   # iframe path matches bundle layout
 
-      - name: Boot bridge without upstream, probe endpoints
+      - name: Boot bridge on dead upstream and run smoke suite
         env:
-          STRATA_URL: http://127.0.0.1:9   # deliberately dead: exercises adapter fallback
-          BRIDGE_PORT: '8790'
-          BRIDGE_BIND: 127.0.0.1
-          REALTIME_KEY: "*** test"
-        run: |
-          node bridge.mjs & echo $! > bridge.pid
-          for i in $(seq 1 30); do
-            curl -sf http://127.0.0.1:8790/health >/dev/null 2>&1 && break
-            sleep 0.5
-          done
-          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8790/health)
-          [ "$code" = "200" ] || { echo "FAIL /health -> $code"; exit 1; }
-          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8790/)
-          [ "$code" = "200" ] || { echo "FAIL / -> $code"; exit 1; }
-          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8790/atlas/index.html)
-          [ "$code" = "200" ] || { echo "FAIL atlas -> $code"; exit 1; }
-          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8790/chat \
-                 -H 'content-type: application/json' -d '{}')
-          [ "$code" = "401" ] || { echo "FAIL chat gate -> $code"; exit 1; }
-          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8790/auth \
-                 -H 'x-realtime-key: *** test')
-          [ "$code" = "200" ] || { echo "FAIL auth -> $code"; exit 1; }
-          kill "$(cat bridge.pid)"
-          echo "smoke OK"
+          STRATA_URL: 'http://127.0.0.1:9'   # deliberately dead: exercises adapter fallback
+          BRIDGE_PORT: '8795'
+          BRIDGE_BIND: '127.0.0.1'
+          # NOTE: no REALTIME_KEY here — tests/smoke.sh generates its own random key
+          # via $RANDOM and exports it itself, so no secret is hardcoded in this file.
+        run: bash tests/smoke.sh
+
+      - name: Mock-engine e2e
+        # tests/e2e.sh self-manages everything: boots tests/mock-engine.mjs as a fake
+        # OpenAI engine, grabs two ephemeral ports via python3, generates the test key
+        # at runtime from $RANDOM fragments, and cleans up on exit. No env needed.
+        run: bash tests/e2e.sh
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build release artifacts (tar.gz + sha256sums)
+        run: bash scripts/package.sh
+
+      - name: Upload distribution artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: realtime-atlas-dist
+          path: |
+            dist-staging/*.tar.gz
+            dist-staging/sha256sums.txt
+          if-no-files-found: error

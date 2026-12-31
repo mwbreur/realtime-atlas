@@ -19,12 +19,18 @@ import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 // Request ids seen as "in flight" in telemetry — lets us mark the page's own chat
 // requests; everything else on :8080 is real work happening elsewhere (e.g. this agent chat).
-const inflight = new Map(); // request id → { at, preview }
+// Canonical FULL request-id string → { at, preview }. A transient `pending:<turn>`
+// key lives here until the first chunk reveals the real id (issues #3/#6).
+const inflight = new Map();
 const agentInflight = new Map(); // agent request id → admitted time (for elapsed tracking)
-import { readFile } from 'node:fs/promises';
+// Canonical id normalization for telemetry correlation (issues #3/#6): engine ids
+// may arrive numeric or string; every comparison goes through this single form.
+function normId(x) { return String(x ?? '').trim(); }
+import { readFile, stat } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildRecording, trimStrataEntries, fnv, VOCAB } from './lib/recording.mjs';
+import { gzipSync } from 'node:zlib';
+import { buildRecording, trimStrataEntries } from './lib/recording.mjs';
 
 const ROOT = fileURLToPath(new URL('.', import.meta.url));
 const STRATA = process.env.STRATA_URL || 'http://127.0.0.1:8080';
@@ -35,54 +41,119 @@ process.on('uncaughtException', e => console.error('[bridge] uncaught exception:
 const pn = Number(process.env.BRIDGE_PORT || 4190);
 const PORT = Number.isFinite(pn) && pn > 0 && pn < 65536 ? pn : 4190;
 
-// Password gate for POST /chat — the page is public through portal nginx, so
-// generations require the bridge password (REALTIME_KEY in bridge.env).
-// Empty key = no gate (local dev only). Read-only endpoints stay open.
+// Privacy contract: when REALTIME_KEY is set, private endpoints (GET/DELETE /buffer,
+// GET /recording, GET /feed, GET /model) and POST /chat require the key via header
+// x-realtime-key OR ?key=<value> (timing-safe compare). SSE /events stays connectable
+// anonymously, but private event TYPES (tok, buffer, chat_start, chat_end, agent,
+// agent_progress, agent_event) reach ONLY authenticated connections (key via ?key=<value>
+// connect time); public types (sys, live, heartbeat) always flow. Empty key = open dev mode.
 const KEY = process.env.REALTIME_KEY || '';
+if (!KEY) console.warn('[bridge] WARNING: REALTIME_KEY is empty — exposure is unauthenticated (dev mode only).');
 // Timing-safe key compare (both gate sites share this helper).
-function keyOk(hdr) {
+function keyOk(provided) {
   if (!KEY) return true;
-  const a = Buffer.from(String(hdr || '')), b = Buffer.from(KEY);
+  const a = Buffer.from(String(provided ?? '')), b = Buffer.from(KEY);
   return a.length === b.length && timingSafeEqual(a, b);
 }
-const LAUNCH_JSON = process.env.STRATA_LAUNCH || '/home/michiel/.local/state/strata/launch/gsq-rco-iq3_xxs-100k.json';
+// Per-request gate: header OR query param. The key value is never logged or echoed.
+function reqKeyOk(req, url) {
+  if (!KEY) return true;
+  if (keyOk(req.headers['x-realtime-key'])) return true;
+  return keyOk(url?.searchParams.get('key'));
+}
+// Issue #22: optional bearer auth for the upstream engine. Never logged or echoed.
+const UPSTREAM_API_KEY = process.env.UPSTREAM_API_KEY || process.env.STRATA_API_KEY || '';
+function upFetch(url, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (UPSTREAM_API_KEY) headers.Authorization = `Bearer ${UPSTREAM_API_KEY}`;
+  return fetch(url, { ...opts, headers });
+}
+// Issue #24: no machine-specific default launch path — derive from live /props only.
+const LAUNCH_JSON = process.env.STRATA_LAUNCH || null;
+
+// Issue #16: DNS-rebinding hardening via an explicit origin allowlist.
+// ALLOWED_ORIGINS is a comma-separated origin list (e.g. 'https://portal.example.com').
+// When set, state-changing routes (/chat POST, /buffer DELETE) and private-data GETs
+// reject requests whose Origin header matches neither the list nor same-origin-as-Host.
+// When UNSET, behavior is unchanged: loopback bind + REALTIME_KEY remain the baseline
+// protection — DNS-rebinding hardening requires explicitly configured origins.
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
+  .split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
+function originBlocked(req) {
+  if (!ALLOWED_ORIGINS.length) return false;              // unset -> no opinion (baseline protections apply)
+  const origin = req.headers.origin;
+  if (!origin) return false;                              // no Origin header: curl/scripts/non-CORS clients proceed
+  const clean = String(origin).trim().replace(/\/+$/, '');
+  if (ALLOWED_ORIGINS.includes(clean)) return false;      // explicit allowlist hit
+  try { return new URL(clean).host !== req.headers.host; } catch { return true; } // unparseable origin -> block; same-origin-as-Host passes
+}
 
 // ---- engine adapter --------------------------------------------------------
-// Strata exports rich /v1/telemetry. Unpatched Limbo returns 404 there and only
-// exposes /props, /slots and Prometheus /metrics — then the snapshot below is
-// synthesized from those real endpoints. The patched limbo_serve_gpu DOES export
-// /v1/telemetry (queued/admitted/first_token/finished moments + recent rows with
-// real token counts), so the 200-path serves it directly; engine stays 'limbo'
-// per its own label, and devices/ram are measured locally when omitted.
+// Issue #7: honest adapter capability model. Engine identity is NEVER claimed from
+// absence of evidence. Positive signals only:
+//   - a live /v1/telemetry answering with an engine label ('limbo'/'llama.cpp'/'ollama')
+//   - a recognisable build_info in /props ('limbo', 'llama', 'ollama')
+// Anything else -> 'openai-generic': the chat proxy still works, system panels report
+// exactly which probes answered, and unprobed sections are OMITTED from snapshots —
+// never fabricated zeros. Devices/ram remain honest local measurements.
 // plus a local log of every /chat generation this bridge proxies (so /feed and
 // the recent-rows stay populated with genuine data instead of going stale).
-let engineMode = 'strata';
+const adapter = { name: 'openai-generic', probes: { telemetry: false, props: false, slots: false, metrics: false } };
+const fallbackData = { props: null, slots: null, metrics: null }; // cached probe payloads (latched on success)
+let adapterRetryAt = 0;   // earliest next probe attempt while nothing has answered yet
+let adapterLogged = false;
+let engineMode = 'unknown'; // displayed engine id; mirrors adapter.name (+ evidence detail)
 const localRecent = []; // { id, time, duration_s, finish, prompt_tokens, output_tokens, preview }
 const gpuCache = { at: 0, devices: [] };
 const ramCache = { at: 0, info: null };
+// Issue #18: honest probe provenance, surfaced in the sys payload. Never throws.
+let devicesProbe = { backend: 'none', reason: null }; // backend: 'nvidia'|'amd'|'none'; reason: null|'binary_missing'|'exec_failed'|'parse'
+const ramProbe = process.platform === 'linux'
+  ? { supported: true, reason: null }
+  : { supported: false, reason: 'platform' }; // non-Linux: marked, not silently null
+
+async function execProbe(bin, args) {
+  const { execFile } = await import('node:child_process');
+  return new Promise((res2, rej) => execFile(bin, args, { timeout: 3000, killSignal: 'SIGTERM' }, (e, out) => e ? rej(e) : res2(out)));
+}
 
 async function gpuDevices() {
   const now = Date.now();
   if (now - gpuCache.at < 2000) return gpuCache.devices;
   gpuCache.at = now;
+  const num = (x) => { const n = Number(x); return Number.isFinite(n) ? n : null; };
+  // NVIDIA first.
   try {
-    const { execFile } = await import('node:child_process');
-    const stdout = await new Promise((res2, rej) => execFile(
-      'nvidia-smi',
-      ['--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit', '--format=csv,noheader,nounits'],
-      (e, out) => e ? rej(e) : res2(out)));
-    gpuCache.devices = stdout.trim().split('\n').map(line => {
+    const stdout = await execProbe('nvidia-smi', ['--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit', '--format=csv,noheader,nounits']);
+    const devs = stdout.trim().split('\n').filter(Boolean).map(line => {
       const f = line.split(',').map(s => s.trim());
-      const num = (x) => { const n = Number(x); return Number.isFinite(n) ? n : null; };
       return { index: Number(f[0]), name: f[1], mem_used: Math.round((num(f[2]) || 0) * 1048576), mem_total: Math.round((num(f[3]) || 0) * 1048576), util: num(f[4]), temp: num(f[5]), power: num(f[6]), power_limit: num(f[7]) };
     });
-  } catch { /* keep last known */ }
-  return gpuCache.devices;
+    if (devs.length) { gpuCache.devices = devs; devicesProbe = { backend: 'nvidia', reason: null }; return gpuCache.devices; }
+  } catch { /* fall through to the AMD probe */ }
+  // AMD best-effort: rocm-smi --showuse --csv ("GPU use (%)" column).
+  try {
+    const stdout = await execProbe('rocm-smi', ['--showuse', '--csv']);
+    const rows = stdout.trim().split('\n').filter(Boolean);
+    const hdr = rows.shift() || '';
+    const cols = hdr.split(',').map(s => s.trim());
+    const useIdx = Math.max(1, cols.findIndex(c => /use/i.test(c)));
+    const devs = rows.map((line, i) => {
+      const f = line.split(',').map(s => s.trim());
+      return { index: Number(f[0]) || i, name: null, mem_used: null, mem_total: null, util: num(f[useIdx]), temp: null, power: null, power_limit: null };
+    }).filter(d => d.index != null);
+    if (devs.length) { gpuCache.devices = devs; devicesProbe = { backend: 'amd', reason: null }; return gpuCache.devices; }
+    devicesProbe = { backend: 'none', reason: 'parse' };
+  } catch (e) {
+    devicesProbe = e?.code === 'ENOENT' ? { backend: 'none', reason: 'binary_missing' } : { backend: 'none', reason: 'exec_failed' };
+  }
+  return gpuCache.devices; // keep last known on failure
 }
 
 async function ramInfo() {
   const now = Date.now();
   if (now - ramCache.at < 2000 && ramCache.info) return ramCache.info;
+  if (!ramProbe.supported) return null; // issue #18: non-Linux marked via ram_probe, not silently null
   try {
     const txt = await readFile('/proc/meminfo', 'utf8');
     const kb = (name) => { const m = txt.match(new RegExp(`^${name}:\\s+(\\d+)`, 'm')); return m ? Number(m[1]) * 1024 : null; };
@@ -104,34 +175,77 @@ function parseProm(txt) {
   return m;
 }
 
-async function limboSnapshot() {
-  const [propsR, slotsR, metR] = await Promise.all([
-    fetch(`${STRATA}/props`, { signal: AbortSignal.timeout(3000) }),
-    fetch(`${STRATA}/slots`, { signal: AbortSignal.timeout(3000) }),
-    fetch(`${STRATA}/metrics`, { signal: AbortSignal.timeout(3000) }),
-  ]);
-  const props = await propsR.json();
-  const slotsRaw = await slotsR.json();
-  const m = parseProm(await metR.text());
-  const slotArr = Array.isArray(slotsRaw) ? slotsRaw : [];
+// Issue #7: probe the Limbo-style endpoints through upFetch (so UPSTREAM_API_KEY
+// applies). A probe answering 200 with a parseable body latches TRUE forever; failed
+// probes are retried at most every 10s so a dead upstream stays cheap. Only probing
+// what has not answered yet keeps successful probes from being re-fetched each poll.
+async function probeAdapterEndpoints() {
+  if (adapter.probes.props && adapter.probes.slots && adapter.probes.metrics) return; // fully latched
+  const anyLatched = adapter.probes.props || adapter.probes.slots || adapter.probes.metrics;
+  const now = Date.now();
+  if (adapterRetryAt > now && !anyLatched) return; // nothing answered yet: back off to <=1 attempt / 10s
+  adapterRetryAt = now + 10000;
+  const grab = async (path, kind) => {
+    try {
+      const r = await upFetch(`${STRATA}${path}`, { signal: AbortSignal.timeout(3000) });
+      if (!r.ok) return null;
+      if (kind === 'text') { const txt = await r.text(); return txt.trim() ? txt : null; }
+      const j = await r.json();
+      if (kind === 'array' && !Array.isArray(j)) return null;
+      if (kind === 'object' && (j == null || typeof j !== 'object' || Array.isArray(j))) return null;
+      return j;
+    } catch { return null; }
+  };
+  const tasks = [];
+  if (!adapter.probes.props) tasks.push(grab('/props', 'object').then(j => { if (j) { fallbackData.props = j; caps.props = true; adapter.probes.props = true; } }));
+  if (!adapter.probes.slots) tasks.push(grab('/slots', 'array').then(j => { if (j) { fallbackData.slots = j; caps.slots = true; adapter.probes.slots = true; } }));
+  if (!adapter.probes.metrics) tasks.push(grab('/metrics', 'text').then(j => { if (j) { fallbackData.metrics = parseProm(j); caps.metrics = true; adapter.probes.metrics = true; } }));
+  if (tasks.length) await Promise.all(tasks);
+}
+
+// Snapshot built from whichever probes ACTUALLY answered — unprobed sections are
+// OMITTED (the page degrades gracefully on missing keys), never zero-filled.
+async function fallbackSnapshot() {
+  const props = fallbackData.props, slots = fallbackData.slots, m = fallbackData.metrics;
+  const slotArr = Array.isArray(slots) ? slots : [];
   const devices = await gpuDevices();
-  return {
-    engine: 'limbo',
+  const snap = {
+    engine: adapter.name,
     sampled_at: Date.now() / 1000,
-    model: { id: props.model_alias || null, loaded: !props.is_sleeping, context: props.n_ctx ?? null, vision: !!props.vision },
-    work: { active: slotArr.filter(s => s.is_processing).length, queued: m.requests_deferred ?? 0, slots_effective: props.total_slots ?? slotArr.length },
-    rates: {
-      answer_tok_s: m.predicted_tokens_seconds ?? null,
-      answer_window_s: null,
-      prefill_tok_s: m.prompt_tokens_seconds ?? null,
-      output_tokens_server_counter: m.tokens_predicted_total ?? 0,
-    },
+    model: props ? { id: props.model_alias || null, loaded: !props.is_sleeping, context: props.n_ctx ?? null, vision: !!props.vision } : null,
     devices,
     ram: await ramInfo(),
     recent: localRecent.slice(0, 8).map(r => ({ ...r })),
-    totals: { output_tokens: m.tokens_predicted_total ?? 0, prompt_tokens: m.prompt_tokens_total ?? 0 },
-    activity: { events: [] }, // Limbo has no per-request event export
+    totals: m ? { output_tokens: m.tokens_predicted_total ?? 0, prompt_tokens: m.tokens_predicted_total ?? 0 } : undefined,
+    activity: { events: [] }, // this engine exports no per-request event history
   };
+  if (props || slotArr.length || m) {
+    snap.work = {
+      active: slotArr.filter(s => s.is_processing).length,
+      queued: m?.requests_deferred ?? null,
+      slots_effective: props?.total_slots ?? (slotArr.length || null),
+    };
+  }
+  if (m) {
+    snap.rates = {
+      answer_tok_s: m.predicted_tokens_seconds ?? null,
+      answer_window_s: null,
+      prefill_tok_s: m.prompt_tokens_seconds ?? null,
+      output_tokens_server_counter: m.tokens_predicted_total ?? null,
+    };
+  }
+  return snap;
+}
+
+// Evidence-based classification from build_info ONLY. Returns null when there is no
+// evidence at all — callers must then report 'openai-generic', never guess 'limbo'.
+// An unrecognisable but REAL build_info yields an 'other:' display hint only.
+function classifyBuildInfo(info) {
+  const low = String(info || '').toLowerCase();
+  if (/limbo/.test(low)) return 'limbo';
+  if (/llama/.test(low)) return 'llama.cpp';
+  if (/ollama/.test(low)) return 'ollama';
+  return low ? 'other:' + low : null;
 }
 
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml' };
@@ -144,72 +258,132 @@ const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
 const MAX_STEPS = 32;   // viewer validator caps recording count at 33
 const TOPK = 10;
 const TURN_CAP = 4;     // sealed turns kept, newest first
-const BUILT_CAP = 2;    // cached built recordings (each ~17 MB)
+const RAW_CAP = 4096;   // per-turn raw entry cap (issue #9): past it we stop appending but keep counting
+const TOTAL_RAW_BUDGET = 64 * 1024 * 1024; // approx bytes across all sealed turns
+const BUILT_BYTES_CAP = 48 * 1024 * 1024;  // cumulative built-recording JSON bytes (replaces the bare count cap)
+let builtBytes = 0;     // running sum of buffer.built value lengths
 const buffer = { seq: 0, active: null, turns: [], built: new Map() };
 
+// Approximate footprint of one raw capture entry: token text (~2B/char UTF-8-ish)
+// + top-k logprob slots. Used for budget accounting only — estimates, not exact.
+function entryBytes(e) {
+  return String(e.token ?? '').length * 2 + (e.top_logprobs?.length || 0) * 24 + 16;
+}
+function turnBytes(t) { let b = t.bytes || 0; if (!t.sealed) { b = 0; for (const e of t.raw) b += entryBytes(e); } return b; }
+
 function bufferState() {
+  let approxBytes = 0;
+  for (const t of buffer.turns) approxBytes += t.bytes || 0;
+  if (buffer.active) approxBytes += turnBytes(buffer.active);
   return {
     capturing: !!buffer.active,
-    active: buffer.active ? { id: buffer.active.id, preview: buffer.active.preview, tokens: buffer.active.raw.length, started: buffer.active.started } : null,
+    active: buffer.active ? { id: buffer.active.id, preview: buffer.active.preview, tokens: buffer.active.raw.length, generated: buffer.active.generated, truncated: !!buffer.active.truncated, started: buffer.active.started } : null,
     turns: buffer.turns.map(t => ({
       id: t.id, preview: t.preview, prompt: t.prompt, started: t.started, finished: t.finished,
       steps: Math.min(t.raw.length, MAX_STEPS), captured: t.raw.length,
-      buildable: trimStrataEntries(t.raw.slice(0, MAX_STEPS), TOPK).length >= 3,
+      generated: t.generated, truncated: !!t.truncated,
+      // Buildable ONLY with >=3 entries carrying numeric logprobs + real top-k
+      // (logprobs-less turns cannot produce a recording — issues #5/#9).
+      buildable: t.raw.some(e => Number.isFinite(e.logprob)) && trimStrataEntries(t.raw.slice(0, MAX_STEPS), TOPK).length >= 3,
     })),
+    approx_bytes: approxBytes,
   };
 }
 function broadcastBuffer() { broadcast('buffer', bufferState()); }
 
 function sealTurn(t) {
   if (t.sealed) return;
-  t.sealed = true;
   t.finished = Date.now() / 1000;
+  // Compute byte size BEFORE flipping `sealed`: turnBytes() only recomputes from
+  // raw entries while a turn is unsealed (issue #9 accounting bug found by e2e).
+  t.bytes = turnBytes(t);
+  t.sealed = true;
   buffer.turns.unshift(t);
-  while (buffer.turns.length > TURN_CAP) { const old = buffer.turns.pop(); buffer.built.delete(old.id); }
+  // Evict oldest sealed turns beyond TURN_CAP or beyond the total raw-byte budget
+  // (issue #9). Keeps at least the newest turn even in the (unreachable given
+  // RAW_CAP) case where a single turn exceeded the budget.
+  while (buffer.turns.length > 1 && (buffer.turns.length > TURN_CAP || buffer.turns.reduce((a, x) => a + (x.bytes || 0), 0) > TOTAL_RAW_BUDGET)) {
+    const old = buffer.turns.pop();
+    builtBytes -= buffer.built.get(old.id)?.length || 0;
+    buffer.built.delete(old.id);
+  }
   if (buffer.active === t) buffer.active = null;
   broadcastBuffer();
 }
 
 // ---- telemetry poller: keep latest snapshot, broadcast to SSE clients ----
 let latestSys = null;
+// Capability flags for /status and the page (issues #17/#19): what the engine exports.
+const caps = { telemetry: false, lifecycle: false, props: false, slots: false, metrics: false, logprobs: true };
+// Poll health for /status (issue #19): category strings only, never stack traces.
+let lastPollOk = false;
+let lastPollAtTs = 0;
+let lastError = null; // {category:'timeout'|'refused'|'http_'+code|'parse'} | null
 async function pollTelemetry() {
   try {
     // TTL prune: 'admitted' entries whose 'finished' never arrived must not leak.
     const nowS = Date.now() / 1000;
     for (const [id, at] of agentInflight) if (nowS - (at || 0) > 600) agentInflight.delete(id);
-    const r = await fetch(`${STRATA}/v1/telemetry`, { signal: AbortSignal.timeout(4000) });
+    // Issue #3/#6: prune stale inflight correlations (>300s) on every poll.
+    for (const [id, meta] of inflight) if (nowS - (meta?.at || 0) > 300) inflight.delete(id);
+    const r = await upFetch(`${STRATA}/v1/telemetry`, { signal: AbortSignal.timeout(4000) });
     let t;
     if (!r.ok) {
-      // No strata telemetry (Limbo): synthesize from its real endpoints.
-      if (engineMode === 'strata') {
-        let info = '';
-        try { info = String((await (await fetch(`${STRATA}/props`, { signal: AbortSignal.timeout(3000) })).json()).build_info || ''); } catch {}
-        const low = info.toLowerCase();
-        engineMode = /limbo/.test(low) ? 'limbo' : /llama/.test(low) ? 'llama.cpp' : (low ? 'other:' + low : 'limbo');
-        console.log(`[bridge] /v1/telemetry unavailable -> engine '${engineMode}' (build_info: ${info || 'none'})`);
+      lastError = { category: 'http_' + r.status };
+      caps.telemetry = false;
+      adapter.probes.telemetry = false;
+      // Issue #7: no telemetry export -> probe the real endpoints, classify ONLY
+      // from positive evidence, and build the snapshot from what actually answered.
+      await probeAdapterEndpoints();
+      const info = String(fallbackData.props?.build_info || '');
+      const ev = classifyBuildInfo(info);
+      if (ev === 'limbo' || ev === 'llama.cpp' || ev === 'ollama') { adapter.name = ev; engineMode = ev; }
+      else if (ev) { if (adapter.name === 'openai-generic') engineMode = ev; } // real-but-unrecognised build_info: display hint, never an identity claim
+      else { adapter.name = 'openai-generic'; if (engineMode === 'unknown') engineMode = 'openai-generic'; }
+      if (!adapterLogged) {
+        adapterLogged = true;
+        console.log(`[bridge] /v1/telemetry unavailable -> adapter '${adapter.name}' (build_info: ${info || 'none'}; probes: props=${adapter.probes.props} slots=${adapter.probes.slots} metrics=${adapter.probes.metrics})`);
       }
-      t = await limboSnapshot();
+      t = await fallbackSnapshot();
     } else {
       t = await r.json();
-      // A 200 does not mean strata: the patched Limbo answers too. Trust its own label.
+      caps.telemetry = true;
+      adapter.probes.telemetry = true;
+      // A 200 does not mean strata: trust the engine's OWN label; unrecognised
+      // labels stay 'openai-generic' rather than guessing an identity (issue #7).
       const ek = String(t.engine || '').toLowerCase();
-      const next = /limbo/.test(ek) ? 'limbo' : /llama/.test(ek) ? 'llama.cpp' : /vllm|ollama/.test(ek) ? ek : 'strata';
-      if (engineMode !== next) { engineMode = next; console.log(`[bridge] engine '${engineMode}' (telemetry label: ${t.engine || 'unset'})`); }
+      const next = /limbo/.test(ek) ? 'limbo' : /llama/.test(ek) ? 'llama.cpp' : /ollama/.test(ek) ? 'ollama' : 'openai-generic';
+      if (adapter.name !== next || engineMode !== next) {
+        adapter.name = next; engineMode = next;
+        console.log(`[bridge] engine '${next}' (telemetry label: ${t.engine || 'unset'})`);
+      }
     }
+    // Upstream answered this cycle (telemetry directly, or a successful fallback snapshot).
+    lastPollOk = true;
+    lastPollAtTs = Date.now();
+    lastError = null;
+    caps.lifecycle = !!(t.activity?.events?.length || (t.recent || []).length);
     // keep payload small & stable for the page
     latestSys = {
       engine: t.engine || engineMode,
       sampled_at: t.sampled_at,
       model: t.model,
-      work: { active: t.work?.active ?? 0, queued: t.work?.queued ?? 0, slots_effective: t.work?.slots_effective },
-      rates: t.rates,
+      // Pass-through: sections no probe proves are null/omitted, never zero-filled (issue #7).
+      work: t.work ? { active: t.work.active ?? 0, queued: t.work.queued ?? 0, slots_effective: t.work.slots_effective } : null,
+      rates: t.rates || null,
       devices: (t.devices?.length ? t.devices : await gpuDevices()).map(d => ({ index: d.index, name: d.name, mem_used: d.mem_used, mem_total: d.mem_total, util: d.util, temp: d.temp, power: d.power, power_limit: d.power_limit })),
       ram: t.ram || await ramInfo(),
-      lifecycle: !!(t.activity?.events?.length || (t.recent || []).length),  // per-request history exists -> page drops the "no export" note
+      devices_probe: devicesProbe, // issue #18: honest probe provenance
+      ram_probe: ramProbe,
+      adapter: { name: adapter.name, probes: { telemetry: caps.telemetry, props: caps.props, slots: caps.slots, metrics: caps.metrics } }, // issue #7: ADDITIVE adapter info
+      lifecycle: caps.lifecycle, // per-request history exists -> page drops the "no export" note
+      // Capability matrix mirrored onto the sys payload so the page can react to
+      // logprobs-less engines (issue #5) without polling /status separately.
+      capabilities: { telemetry: caps.telemetry, lifecycle: caps.lifecycle, props: caps.props, slots: caps.slots, metrics: caps.metrics, gpu: devicesProbe.backend !== 'none', ram: ramProbe.supported, logprobs: caps.logprobs },
       recent: (t.recent || []).slice(0, 8),
-      totals: t.totals,
+      totals: t.totals || null,
     };
-    // Label each recent request by origin using observed in-flight telemetry.
+    // Label each recent request by origin using the observed in-flight correlation.
     const seen = new Set();
     for (const s of (t.work?.slots || [])) {
       const id = s.id || s.request_id;
@@ -219,13 +393,10 @@ async function pollTelemetry() {
       if (ev.request_id) seen.add(String(ev.request_id));
     }
     latestSys.recent = latestSys.recent.map(r => {
-      const id = String(r.id);
-      const meta = inflight.get(id);
-      let src;
-      if (meta) src = 'atlas';                      // page's own chat proxy request
-      else if ((r.prompt_tokens || 0) > 4000) src = 'agent'; // huge cached prompt = this conversation
-      else src = 'other';
-      return { ...r, src, preview: meta?.preview };
+      // Honest attribution (issue #17): only requests THIS bridge proxies carry an
+      // in-flight correlation; everything else is simply external. No size heuristics.
+      const meta = inflight.get(normId(r.id));
+      return { ...r, src: meta ? 'atlas' : 'external', preview: meta?.preview };
     });
     broadcast('sys', latestSys);
 
@@ -288,8 +459,9 @@ async function pollTelemetry() {
         agentSeenSeed.lastSeq = maxSeq2;
       }
       // In-flight agent requests → progress broadcast (only when something runs).
-      const big = new Set((t.recent || []).filter(r => (r.prompt_tokens || 0) > 4000).map(r => String(r.id)));
-      const runningAgents = [...activeIds].filter(id => big.has(id) || agentInflight.has(id));
+      // Observed active requests only — lifecycle, NOT ownership: the engine exports
+      // no origin metadata, so nothing here claims which client a request belongs to (#17).
+      const runningAgents = [...activeIds];
       if (runningAgents.length) {
         broadcast('agent_progress', {
           at: Date.now() / 1000,
@@ -302,9 +474,7 @@ async function pollTelemetry() {
       pollTelemetry.lastRunning = runningAgents.length > 0;
     }
     // Event-level pulses: admitted / first_token / finished as they happen.
-    // Size/source is unknown until the request finishes, so these are unlabeled
-    // pulses; the page upgrades them to "this conversation" when the id later
-    // completes agent-sized (>4000 prompt tokens).
+    // Unlabeled lifecycle pulses — no origin claim is possible or made (issue #17).
     let lastSeq = 0;
     for (const ev of (t.activity?.events || [])) if (ev.seq > lastSeq) lastSeq = ev.seq;
     if (lastSeq && lastSeq !== lastActivitySeq) {
@@ -317,20 +487,15 @@ async function pollTelemetry() {
       }
       lastActivitySeq = lastSeq;
     }
-    const seenIds = new Set(agentSeen.keys());
-    for (const r of (t.recent || []).slice(0, 12)) {
-      const id = String(r.id);
-      if ((r.prompt_tokens || 0) <= 4000) continue; // not this conversation
-      if (seenIds.has(id)) continue;
-      agentSeen.set(id, { time: r.time });
-      // Only emit fresh completions — stale history must not trigger auto-replays.
-      if (Date.now() / 1000 - (r.time || 0) > 120) continue;
-      broadcast('agent', { id, at: Date.now() / 1000, prompt_tokens: r.prompt_tokens, output_tokens: r.output_tokens, duration_s: r.duration_s, decode_ms: r.decode_ms, finish: r.finish, state: activeIds.has(id) ? 'running' : 'done' });
-    }
-    if (agentSeen.size > 200) { const ks = [...agentSeen.keys()]; for (let i = 0; i < ks.length - 100; i++) agentSeen.delete(ks[i]); }
-  } catch { /* strata momentarily down; keep last snapshot */ }
+  } catch (e) {
+    // Issue #19: categorize failures WITHOUT stack traces; successes reset above.
+    const nm = e?.name || '';
+    if (nm === 'TimeoutError' || nm === 'AbortError') lastError = { category: 'timeout' };
+    else if (nm === 'SyntaxError') lastError = { category: 'parse' };
+    else lastError = { category: 'refused' }; // connection refused / DNS / network level
+    /* strata momentarily down; keep last snapshot */
+  }
 }
-const agentSeen = new Map(); // request id → first-seen meta
 let lastActivitySeq = 0;     // seq of last processed activity event (0 = skip backlog)
 const agentSeenSeed = { lastSeq: 0 }; // activity seq watermark for agent lifecycle tracking
 
@@ -345,10 +510,18 @@ let liveBuf = [];            // batched lifecycle events not yet broadcast
 let lastBusy = false;
 
 const sseClients = new Set();
+// Issue #20: in-flight upstream AbortControllers (chat proxy) so graceful shutdown
+// can abort them; SSE heartbeat timers ride on res.hbTimer and die with the client.
+const upstreamCtrls = new Set();
+// Privacy contract: private event types reach ONLY authenticated SSE connections.
+// Public: sys, live, heartbeat (+ comment frames). Everything else is private.
+const PRIVATE_EVENTS = new Set(['tok', 'buffer', 'chat_start', 'chat_end', 'agent', 'agent_progress', 'agent_event']);
 function broadcast(event, data) {
+  const priv = PRIVATE_EVENTS.has(event);
   const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const res of sseClients) {
     if (res.writableEnded || res.destroyed) { sseClients.delete(res); continue; }
+    if (priv && !res.sseAuthed) continue; // anonymous clients receive public types only
     if (res.writableLength > 1_000_000) { sseClients.delete(res); try { res.end(); } catch {} continue; }
     try { res.write(msg); } catch { sseClients.delete(res); try { res.end(); } catch {} }
   }
@@ -356,7 +529,7 @@ function broadcast(event, data) {
 
 // Reentrancy guard: a slow poll must not overlap the next tick (seq watermarks).
 let polling = false;
-setInterval(() => {
+const pollTimer = setInterval(() => { // issue #20: named so shutdown can clearInterval it
   if (polling) return;
   polling = true;
   pollTelemetry().catch(() => {}).finally(() => { polling = false; });
@@ -371,18 +544,21 @@ async function handleChat(req, res) {
   req.on('data', c => { bytes += c.length; if (bytes > 1e6) { res.writeHead(413, { 'Content-Type': 'application/json' }); try { res.end('{"error":"body too large"}'); } catch {} req.destroy(); return; } chunks.push(c); });
   req.on('end', async () => {
     let parsed;
-    try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { res.writeHead(400); return res.end('{"error":"bad json"}'); }
-    if (!Array.isArray(parsed.messages)) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end('{"error":"messages must be an array"}'); }
-    const promptText = parsed.messages.map(m => String(m?.content ?? '')).join('\n');
-    const payload = {
-      model: parsed.model || undefined,
-      messages: parsed.messages,
-      max_tokens: Math.min(Number(parsed.max_tokens) || 256, 1024),
-      temperature: parsed.temperature ?? 0.8,
-      stream: true,
-      logprobs: true,
-      top_logprobs: Math.min(Number(parsed.top_logprobs) || TOPK, 20),
-    };
+    try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end('{"error":"bad json"}'); }
+    // Issue #15: structural validation — clear JSON errors; coerce/clamp every field.
+    if (!Array.isArray(parsed.messages) || !parsed.messages.length
+        || parsed.messages.some(m => m == null || typeof m !== 'object' || Array.isArray(m))) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end('{"error":"messages must be a non-empty array of objects"}');
+    }
+    const messages = parsed.messages.map(m => ({ role: m.role != null ? String(m.role) : 'user', content: String(m.content ?? '') }));
+    const promptText = messages.map(m => m.content).join('\n');
+    const mtRaw = Math.trunc(Number(parsed.max_tokens));
+    const maxTokens = Number.isFinite(mtRaw) && mtRaw >= 1 ? Math.min(mtRaw, 1024) : 256; // integer 1..1024, invalid/negative -> 256, never negative
+    const tlRaw = Math.trunc(Number(parsed.top_logprobs));
+    const topLogprobs = Number.isFinite(tlRaw) && tlRaw >= 1 ? Math.min(tlRaw, 20) : TOPK;  // integer 1..20
+    const tempNum = Number(parsed.temperature);
+    const temperature = Number.isFinite(tempNum) && tempNum >= 0 && tempNum <= 2 ? tempNum : 0.8; // finite 0..2 else 0.8
     // A new prompt starts a fresh capture; previously sealed turns stay in history.
     const turn = {
       id: ++buffer.seq,
@@ -390,33 +566,66 @@ async function handleChat(req, res) {
       prompt: promptText.slice(0, 640),
       started: Date.now() / 1000,
       raw: [],          // strata logprob entries {token, logprob, top_logprobs}
+      generated: 0,     // tokens seen — counted even past RAW_CAP (issue #9)
+      truncated: false,
       finished: null, sealed: false,
+      bytes: 0,
     };
     buffer.active = turn;
     broadcastBuffer();
 
     const ac = new AbortController();
+    upstreamCtrls.add(ac); // issue #20: tracked so shutdown can abort in-flight upstreams
     let done = false;
     let idleT = null;
+    // Issues #3/#6: per-request correlation replaces the global '__pending' sentinel.
+    // pendingKey holds the meta until the first chunk reveals the canonical FULL id;
+    // from then on the entry lives under String(j.id). Deleted on completion, failure
+    // and client disconnect alike.
+    const reqMeta = { at: Date.now() / 1000, preview: turn.preview };
+    const pendingKey = `pending:${turn.id}`;
+    inflight.set(pendingKey, reqMeta);
+    let trackedId = null;
+    let logprobsLess = false; // issue #5: set when we had to retry without logprobs
+    let lastUsage = null;     // preserved into chat_end when the engine reports usage
+    const dropInflight = () => { if (trackedId) inflight.delete(trackedId); inflight.delete(pendingKey); upstreamCtrls.delete(ac); };
     // Inactivity watchdog: no upstream chunk for 45s aborts the proxy.
     const armIdle = () => { clearTimeout(idleT); idleT = setTimeout(() => { done = true; ac.abort(); }, 45000); };
     // Detect client disconnect on the RESPONSE stream: on Node 22, req 'close'
     // fires as soon as the request body is fully read — not when the peer leaves.
-    res.on('close', () => { if (!done && !res.writableEnded) { ac.abort(); if (buffer.active === turn) { buffer.active = null; broadcastBuffer(); } } });
+    res.on('close', () => {
+      if (!done && !res.writableEnded) { ac.abort(); dropInflight(); if (buffer.active === turn) { buffer.active = null; broadcastBuffer(); } }
+    });
 
     try {
-      const up = await fetch(`${STRATA}/v1/chat/completions`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: ac.signal,
+      const completionsUrl = `${STRATA}/v1/chat/completions`;
+      const basePayload = { model: parsed.model || undefined, messages, max_tokens: maxTokens, temperature, stream: true };
+      let up = await upFetch(completionsUrl, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...basePayload, logprobs: true, top_logprobs: topLogprobs }), signal: ac.signal,
       });
+      // Issue #5: logprobs-optional engines. Nothing has been sent to the client yet,
+      // so ANY non-ok pre-output allows ONE safe retry without the logprob fields.
+      if (!up.ok) {
+        let why = '';
+        try { why = String(await up.text()).replace(/\s+/g, ' ').slice(0, 160); } catch {}
+        logprobsLess = true;
+        caps.logprobs = false; // surfaces via latestSys.capabilities so the UI can say so
+        console.warn(`[bridge] upstream rejected logprobs (HTTP ${up.status})${why ? ': ' + why : ''} — retrying once without logprobs`);
+        up = await upFetch(completionsUrl, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(basePayload), signal: ac.signal,
+        });
+      }
       armIdle();
-      if (!up.ok || !up.body) { buffer.active = null; broadcastBuffer(); res.writeHead(502); return res.end('{"error":"strata upstream"}'); }
+      if (!up.ok || !up.body) { dropInflight(); buffer.active = null; broadcastBuffer(); res.writeHead(502, { 'Content-Type': 'application/json' }); return res.end('{"error":"strata upstream"}'); }
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'Connection': 'keep-alive' });
-      broadcast('chat_start', { at: Date.now() / 1000, model: payload.model, prompt_preview: turn.preview });
-      inflight.set('__pending', { at: Date.now() / 1000, preview: turn.preview });
+      broadcast('chat_start', { at: Date.now() / 1000, model: basePayload.model, prompt_preview: turn.preview });
 
       const finish = extra => {
         if (done) return; done = true;
         clearTimeout(idleT);
+        dropInflight();
         if (turn.raw.length) sealTurn(turn);
         else if (buffer.active === turn) { buffer.active = null; broadcastBuffer(); }
         // Local request log — feeds /feed + synthetic recent rows when the engine
@@ -425,16 +634,16 @@ async function handleChat(req, res) {
           id: trackedId || `local-${turn.id}`, time: turn.started,
           duration_s: +(Date.now() / 1000 - turn.started).toFixed(2),
           finish: extra?.finish || null, prompt_tokens: null, reused: null,
-          output_tokens: turn.raw.length, prompt_ms: null, decode_ms: null,
+          output_tokens: turn.generated, prompt_ms: null, decode_ms: null,
           preview: turn.preview,
         });
         while (localRecent.length > 12) localRecent.pop();
-        broadcast('chat_end', { at: Date.now() / 1000, ...(extra || {}) });
+        // Preserve finish_reason AND any j.usage the engine reported (issues #5/#3).
+        broadcast('chat_end', { at: Date.now() / 1000, ...(extra || {}), ...(lastUsage ? { usage: lastUsage } : {}) });
       };
 
       const dec = new TextDecoder();
       let buf = '';
-      let trackedId = null;
       for await (const chunk of up.body) {
         armIdle(); // reset inactivity watchdog per chunk
         buf += dec.decode(chunk, { stream: true });
@@ -446,30 +655,43 @@ async function handleChat(req, res) {
           if (payloadStr === '[DONE]') { finish(); try { res.end(); } catch {}; ac.abort(); return; } // abort after end: release upstream body
           try {
             const j = JSON.parse(payloadStr);
+            if (j.usage) lastUsage = j.usage;
             const ch = j.choices?.[0];
             if (!ch) continue;
-            // Track strata's request id so telemetry can mark this row as "atlas".
+            // Issue #3/#6: promote pendingKey -> canonical FULL id string on first chunk.
             if (j.id && !trackedId) {
-              trackedId = String(j.id).split('-').pop();
-              const meta = inflight.get('__pending');
-              if (meta) { inflight.set(trackedId, meta); inflight.delete('__pending'); }
-              // prune: keep the map bounded
-              if (inflight.size > 50) { for (const k of inflight.keys()) { if (k !== trackedId && Date.now() / 1000 - (inflight.get(k)?.at || 0) > 300) inflight.delete(k); } }
+              trackedId = String(j.id);
+              inflight.set(trackedId, reqMeta);
+              inflight.delete(pendingKey);
             }
             const d = ch.delta || {};
             const lp = ch.logprobs;
             const lpField = lp?.content?.length ? 'content' : (lp?.reasoning_content?.length ? 'reasoning_content' : null);
-            const text = d.content || d.reasoning_content || '';
+            // delta.content ?? delta.reasoning_content — ALWAYS usable, with or without logprobs.
+            const text = d.content ?? d.reasoning_content ?? '';
             if (!text && !lpField) { if (ch.finish_reason) finish({ finish: ch.finish_reason }); continue; }
-            const toks = lpField ? lp[lpField] : [];
-            // Buffer capture: keep the real entries (token + top-k logprobs), strata shape.
-            for (const t of toks || []) turn.raw.push({ token: t.token, logprob: t.logprob, top_logprobs: (t.top_logprobs || []).slice(0, TOPK) });
-            const ev = {
-              at: Date.now() / 1000,
-              channel: lpField === 'reasoning_content' ? 'thinking' : 'answer',
-              tokens: (toks || []).map(t => ({ tok: t.token, p: Math.exp(t.logprob), top: (t.top_logprobs || []).slice(0, 8).map(x => ({ tok: x.token, p: Math.exp(x.logprob) })) })),
-            };
-            broadcast('tok', ev);
+            const channel = lpField === 'reasoning_content' ? 'thinking' : 'answer';
+            if (lpField) {
+              // Logprobs present: keep the real entries (token + top-k logprobs), strata shape.
+              const toks = lp[lpField] || [];
+              for (const t of toks) {
+                turn.generated++;
+                if (turn.raw.length < RAW_CAP) turn.raw.push({ token: t.token, logprob: t.logprob, top_logprobs: (t.top_logprobs || []).slice(0, TOPK) });
+                else turn.truncated = true; // past cap (issue #9): stop appending, keep counting
+              }
+              broadcast('tok', {
+                at: Date.now() / 1000, channel,
+                tokens: toks.map(t => ({ tok: t.token, p: Math.exp(t.logprob), top: (t.top_logprobs || []).slice(0, 8).map(x => ({ tok: x.token, p: Math.exp(x.logprob) })) })),
+              });
+            } else {
+              // Logprobs-less mode (issue #5): text still streams fine. One compact raw
+              // entry per chunk with null logprob; such turns report buildable:false
+              // because a recording needs real top-k logprobs.
+              turn.generated++;
+              if (turn.raw.length < RAW_CAP) turn.raw.push({ token: text, logprob: null, top_logprobs: [] });
+              else turn.truncated = true;
+              broadcast('tok', { at: Date.now() / 1000, channel, tokens: [{ tok: text, p: null }] });
+            }
           } catch { /* skip malformed chunk */ }
         }
       }
@@ -477,7 +699,7 @@ async function handleChat(req, res) {
       try { res.end(); } catch {}
     } catch (e) {
       console.error('[bridge] chat upstream fail:', e?.message);
-      inflight.delete('__pending');
+      dropInflight();
       clearTimeout(idleT);
       if (done) { try { res.end(); } catch {} return; } // idle-timeout/client-close: benign
       if (buffer.active === turn) { buffer.active = null; broadcastBuffer(); }
@@ -486,6 +708,9 @@ async function handleChat(req, res) {
     }
   });
 }
+
+// Issue #11: text-ish MIME types worth gzipping (>4KB only; smaller stays raw).
+const GZIP_MIME = new Set(['text/html', 'text/javascript', 'text/css', 'application/json', 'image/svg+xml']);
 
 // ---- static files ----
 async function serveStatic(req, res) {
@@ -498,32 +723,80 @@ async function serveStatic(req, res) {
   if (p.split('/').some(seg => seg.startsWith('.') || seg === 'bridge.env')) { res.writeHead(404); return res.end('not found'); }
   const file = join(ROOT, p);
   if (!file.startsWith(ROOT)) { res.writeHead(403); return res.end(); }
-  try {
-    const data = await readFile(file);
-    res.writeHead(200, { 'Content-Type': MIME[extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store, max-age=0', 'CDN-Cache-Control': 'no-store' });
-    res.end(data);
-  } catch { res.writeHead(404); res.end('not found'); }
+  let st;
+  try { st = await stat(file); } catch { res.writeHead(404); return res.end('not found'); }
+  // Stat-based weak ETag from RAW bytes — stays correct whether or not we gzip below.
+  const etag = `W/"${Math.round(st.mtimeMs)}-${st.size}"`;
+  if (req.headers['if-none-match'] === etag) { res.writeHead(304); return res.end(); }
+  const data = await readFile(file);
+  const mime = MIME[extname(file)] || 'application/octet-stream';
+  const cacheable = p === '/atlas' || p.startsWith('/atlas/') || p === '/assets' || p.startsWith('/assets/');
+  const headers = {
+    'Content-Type': mime,
+    'ETag': etag,
+    'Vary': 'Accept-Encoding',
+    // atlas/** and assets/** are bundled viewer/static assets: short public cache.
+    // index.html and everything else stay no-store (fresh state matters).
+    'Cache-Control': cacheable ? 'public, max-age=300' : 'no-store, max-age=0',
+  };
+  if (!cacheable) headers['CDN-Cache-Control'] = 'no-store';
+  const acceptGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''));
+  if (acceptGzip && st.size > 4096 && GZIP_MIME.has(mime)) {
+    const gz = gzipSync(data);
+    if (gz.length < data.length) {
+      headers['Content-Encoding'] = 'gzip';
+      res.writeHead(200, headers);
+      return res.end(gz);
+    }
+  }
+  res.writeHead(200, headers);
+  res.end(data);
 }
 
-// Bind host: portal nginx (192.168.1.2 container) proxies /unsloth/realtime/ here, so
-// this is publicly reachable. Read-only endpoints stay open; POST /chat requires REALTIME_KEY.
-const BIND_HOST = process.env.BRIDGE_BIND || '0.0.0.0';
+// Issue #2: fail-closed bind. Default is loopback-only ('127.' prefix, 'localhost',
+// '::1' count as loopback). Binding a NON-loopback interface without a password
+// refuses to start unless ATLAS_INSECURE_EXPOSE === '1' is explicitly set — the
+// documented escape hatch for a deliberate unauthenticated exposure. Live deployments
+// behind portal nginx keep BRIDGE_BIND=0.0.0.0 + a real password: that combination
+// passes unchanged.
+const BIND_HOST = process.env.BRIDGE_BIND || '127.0.0.1';
+const isLoopback = h => h === 'localhost' || h === '::1' || /^127\./.test(h);
+if (!isLoopback(BIND_HOST) && !KEY && process.env.ATLAS_INSECURE_EXPOSE !== '1') {
+  console.error(`[bridge] REFUSING to bind ${BIND_HOST}:${PORT} without a password.`);
+  console.error('[bridge] Fix: set a bridge password (recommended), or leave BRIDGE_BIND unset for loopback-only,');
+  console.error('[bridge] or set ATLAS_INSECURE_EXPOSE=1 to explicitly allow an unauthenticated non-loopback exposure.');
+  process.exit(1);
+}
 const server = http.createServer(async (req, res) => {
   res.on('error', () => {}); // destroyed streams must never emit unhandled 'error'
+  // Issue #20: refuse new requests while draining on SIGINT/SIGTERM.
+  if (shuttingDown) { res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Connection': 'close' }); return res.end('{"error":"shutting down"}'); }
   let url;
   try { url = new URL(req.url, `http://${req.headers.host}`); }
   catch { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end('{"error":"bad request url"}'); }
   if (url.pathname === '/events') {
+    // Privacy contract: anyone may connect anonymously, but private event types are
+    // delivered ONLY to connections authenticated via the ?key query param (or header) at connect time.
+    res.sseAuthed = reqKeyOk(req, url);
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'Connection': 'keep-alive' });
     res.write('retry: 2000\n\n');
+    // Public 'sys' frame always flows: the live snapshot, or an honest offline marker
+    // when no poll has succeeded yet (dead upstream / cold start).
     if (latestSys) res.write(`event: sys\ndata: ${JSON.stringify(latestSys)}\n\n`);
-    res.write(`event: buffer\ndata: ${JSON.stringify(bufferState())}\n\n`);
+    // Offline marker carries the SAME additive adapter info (issue #7): honest
+    // probe state even before any poll succeeded — never a guessed identity.
+    else res.write(`event: sys\ndata: ${JSON.stringify({ engine: engineMode, sampled_at: Date.now() / 1000, offline: true, adapter: { name: adapter.name, probes: { telemetry: caps.telemetry, props: caps.props, slots: caps.slots, metrics: caps.metrics } } })}\n\n`);
+    // Private 'buffer' frame: suppressed for anonymous clients.
+    if (res.sseAuthed) res.write(`event: buffer\ndata: ${JSON.stringify(bufferState())}\n\n`);
     sseClients.add(res);
     const keep = setInterval(() => { try { res.write(': hb\n\n'); } catch {} }, 15000);
-    req.on('close', () => { clearInterval(keep); sseClients.delete(res); });
+    res.hbTimer = keep; // issue #20: tracked so shutdown ends it together with the client
+    req.on('close', () => { clearInterval(keep); res.hbTimer = null; sseClients.delete(res); });
     return;
   }
   if (url.pathname === '/chat' && req.method === 'POST') {
+    // Issue #16: origin gate BEFORE auth on state-changing + private-data routes.
+    if (originBlocked(req)) { res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end('{"error":"origin not allowed"}'); }
     if (!keyOk(req.headers['x-realtime-key'])) {
       res.writeHead(401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       return res.end('{"error":"bridge password required"}');
@@ -540,14 +813,19 @@ const server = http.createServer(async (req, res) => {
 
   // Exact model actually loaded/running: strata /props + the launch config args.
   if (url.pathname === '/model' && req.method === 'GET') {
+    if (originBlocked(req)) { res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end('{"error":"origin not allowed"}'); } // issue #16
+    if (!reqKeyOk(req, url)) { res.writeHead(401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end('{"error":"bridge password required"}'); }
     const out = {};
     let lp = null;
     try {
-      const pr = await (await fetch(`${STRATA}/props`, { signal: AbortSignal.timeout(4000) })).json();
+      const pr = await (await upFetch(`${STRATA}/props`, { signal: AbortSignal.timeout(4000) })).json();
       lp = pr;
       out.alias = pr.model_alias || null;
       out.n_ctx = pr.default_generation_settings?.n_ctx ?? null;
     } catch {}
+    // Issue #24: launch config is OPTIONAL (STRATA_LAUNCH env only — no machine-specific
+    // default path). When unset or unreadable, everything derives from live /props below.
+    if (LAUNCH_JSON) {
     try {
       const l = JSON.parse(await readFile(LAUNCH_JSON, 'utf8'));
       const a = l.args || [];
@@ -561,6 +839,7 @@ const server = http.createServer(async (req, res) => {
       const kv = a.indexOf('--kv'); out.kv = kv >= 0 ? String(a[kv + 1]) : null;
       out.vision = a.includes('--vision');
     } catch {}
+    }
     // The LIVE engine outranks the strata launch config: when it states its own
     // truth in /props (build_info, model_path, n_ctx, vision) use that. E.g.
     // Limbo reports vision:false even though the strata config says true.
@@ -584,8 +863,10 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/buffer') {
+    if (originBlocked(req)) { res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end('{"error":"origin not allowed"}'); } // issue #16 (covers GET + DELETE)
+    if (!reqKeyOk(req, url)) { res.writeHead(401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end('{"error":"bridge password required"}'); }
     if (req.method === 'DELETE') {
-      buffer.turns = []; buffer.built.clear(); broadcastBuffer();
+      buffer.turns = []; buffer.built.clear(); builtBytes = 0; broadcastBuffer();
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       return res.end(JSON.stringify(bufferState()));
     }
@@ -594,6 +875,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/recording' && req.method === 'GET') {
+    if (originBlocked(req)) { res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end('{"error":"origin not allowed"}'); } // issue #16
+    if (!reqKeyOk(req, url)) { res.writeHead(401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end('{"error":"bridge password required"}'); }
     const want = url.searchParams.get('turn') || 'last';
     const t = want === 'last' ? buffer.turns[0] : buffer.turns.find(x => String(x.id) === want);
     if (!t) { res.writeHead(404, {'Content-Type':'application/json'}); return res.end('{"error":"no such buffered turn"}'); }
@@ -605,7 +888,10 @@ const server = http.createServer(async (req, res) => {
       const rec = buildRecording(trimmed, t.prompt);
       const json = JSON.stringify(rec);
       buffer.built.set(t.id, json);
-      while (buffer.built.size > BUILT_CAP) { const k = buffer.built.keys().next().value; if (k === t.id) break; buffer.built.delete(k); }
+      builtBytes += json.length;
+      // Issue #9: evict oldest cached recordings once cumulative JSON bytes pass 48MB
+      // (replaces the bare count cap of 2).
+      while (builtBytes > BUILT_BYTES_CAP) { const k = buffer.built.keys().next().value; if (k === t.id) break; builtBytes -= buffer.built.get(k)?.length || 0; buffer.built.delete(k); }
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       return res.end(json);
     } catch (e) {
@@ -620,7 +906,7 @@ const server = http.createServer(async (req, res) => {
   // export none for non-proxy requests. The page drives a labeled synthetic ticker.
   if (url.pathname === '/agent-live' && req.method === 'GET') {
     try {
-      const r = await fetch(`${STRATA}/v1/telemetry`, { signal: AbortSignal.timeout(4000) });
+      const r = await upFetch(`${STRATA}/v1/telemetry`, { signal: AbortSignal.timeout(4000) });
       if (!r.ok) {
         // This engine exports no per-request history: say so honestly
         // instead of throwing, and let the page show the explanation.
@@ -631,33 +917,22 @@ const server = http.createServer(async (req, res) => {
         }));
       }
       const t = await r.json();
-      const agents = (t.recent || []).filter(x => (x.prompt_tokens || 0) > 4000).slice(0, 6);
-      if (!agents.length) { res.writeHead(200, {'Content-Type':'application/json','Cache-Control':'no-store'}); return res.end(JSON.stringify({ rows: [] })); }
-      const a = agents[0];
-      // Synthetic skeleton: real lifecycle numbers, placeholder content.
-      // buildRecording handles offsets/partition/rows/tensors correctly; we only
-      // need per-step text + top choices (padded to 10 by the builder).
-      const total = Math.max(a.output_tokens || 1, 1);
-      const count = Math.min(total, MAX_STEPS); // validator caps at 32 steps
-      const fake = [];
-      for (let i = 0; i < count; i++) {
-        const seed = fnv(`agent|${a.id}|${i}`);
-        fake.push({
-          text: `token ${i + 1}/${count}`,
-          top: [
-            [seed % VOCAB, '·', 0.72, Math.log(0.72)],
-            [(seed + 13) % VOCAB, '·', 0.14, Math.log(0.14)],
-            [(seed + 29) % VOCAB, '·', 0.06, Math.log(0.06)],
-          ],
-        });
-      }
-      const speed = a.decode_ms ? `${(a.output_tokens / (a.decode_ms / 1000)).toFixed(1)} tok/s`
-        : (a.duration_s ? `${(a.output_tokens / a.duration_s).toFixed(1)} tok/s` : '');
-      const rec = buildRecording(fake,
-        `THIS CONVERSATION · ${total} tokens generated in ${Math.round(a.duration_s || 0)}s${speed ? `, ${speed}` : ''} — REAL lifecycle numbers measured by ${engineMode} telemetry. Token content is not exported for non-proxy requests, so steps are placeholders.`);
-      if (count < total) rec.prompt += ` (showing first ${count} of ${total})`;
+      // Issue #17: the engine exports NO request-origin metadata, so recent rows are
+      // shown UNATTRIBUTED. Only ids this bridge itself proxied can be matched
+      // honestly (in-flight correlation); everything else is 'external'. No synthetic
+      // "THIS CONVERSATION" skeleton — that claimed ownership we cannot verify.
+      const rows = (t.recent || []).slice(0, 6).map(x => ({
+        id: normId(x.id), time: x.time, duration_s: x.duration_s, finish: x.finish,
+        prompt_tokens: x.prompt_tokens, reused: x.reused, output_tokens: x.output_tokens,
+        prompt_ms: x.prompt_ms, decode_ms: x.decode_ms,
+        src: inflight.has(normId(x.id)) ? 'atlas' : 'external',
+      }));
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      return res.end(JSON.stringify(rec));
+      return res.end(JSON.stringify({
+        engine: engineMode,
+        rows,
+        note: `${engineMode} does not export request-origin metadata — requests cannot be attributed to a specific client; shown unattributed.`,
+      }));
     } catch (e) {
       console.error('[bridge] agent-live fail:', e?.message);
       res.writeHead(502, {'Content-Type':'application/json'});
@@ -666,18 +941,18 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/feed') {
+    if (originBlocked(req)) { res.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end('{"error":"origin not allowed"}'); } // issue #16
+    if (!reqKeyOk(req, url)) { res.writeHead(401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); return res.end('{"error":"bridge password required"}'); }
     try {
-      const r = await fetch(`${STRATA}/v1/telemetry`, { signal: AbortSignal.timeout(4000) });
+      const r = await upFetch(`${STRATA}/v1/telemetry`, { signal: AbortSignal.timeout(4000) });
       if (r.ok) {
         const t = await r.json();
         if ((t.recent || []).length) {
           const rows = (t.recent || []).slice(0, 12).map(r2 => {
-        const id = String(r2.id);
+        const id = normId(r2.id);
         const meta = inflight.get(id);
-        let src;
-        if (meta) src = 'atlas';
-        else if ((r2.prompt_tokens || 0) > 4000) src = 'agent'; // this conversation: huge cached prompt
-        else src = 'other';
+        // Honest attribution (issue #17): correlated -> 'atlas', otherwise 'external'.
+        const src = meta ? 'atlas' : 'external';
         return { id, time: r2.time, duration_s: r2.duration_s, finish: r2.finish, prompt_tokens: r2.prompt_tokens, reused: r2.reused, output_tokens: r2.output_tokens, prompt_ms: r2.prompt_ms, decode_ms: r2.decode_ms, src, preview: meta?.preview };
       });
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -687,14 +962,67 @@ const server = http.createServer(async (req, res) => {
     } catch (e) { /* fall through to the bridge's own log */ }
     // No per-request export (unpatched engines): serve the bridge's own log of
     // proxied generations (real token counts/timings, labeled atlas).
-    const rows = localRecent.slice(0, 12).map(r2 => ({
-      ...r2, src: inflight.has(String(r2.id)) ? 'atlas' : 'other',
-    }));
+    // These rows are bridge-proxied generations by construction — labeled 'atlas'
+    // honestly (issue #17); no correlation lookup is possible after completion.
+    const rows = localRecent.slice(0, 12).map(r2 => ({ ...r2, src: 'atlas' }));
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     return res.end(JSON.stringify({ rows, engine: engineMode }));
   }
-  if (url.pathname === '/health') { res.writeHead(200, {'Content-Type':'application/json'}); return res.end(JSON.stringify({ ok: true, engine: engineMode })); }
+  // Issue #19: liveness vs readiness. /health says NOTHING about the upstream.
+  if (url.pathname === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({ ok: true, uptime_s: +process.uptime().toFixed(1), engine: engineMode, version: '1.1.0' }));
+  }
+  // Readiness: upstream reachability, adapter, last poll state, capability matrix.
+  if (url.pathname === '/status') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({
+      alive: true,
+      upstream_reachable: lastPollOk,
+      adapter: engineMode,
+      last_poll_ok: lastPollOk,
+      last_poll_age_s: lastPollAtTs ? +((Date.now() - lastPollAtTs) / 1000).toFixed(1) : null,
+      last_error: lastError,
+      capabilities: {
+        telemetry: caps.telemetry,
+        lifecycle: caps.lifecycle,
+        props: caps.props,
+        slots: caps.slots,
+        metrics: caps.metrics,
+        gpu: devicesProbe.backend !== 'none',
+        ram: ramProbe.supported && ramCache.info != null,
+      },
+    }));
+  }
   serveStatic(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} });
 });
+
+// Issue #20: explicit request/time budgets (Node defaults were fine — made explicit).
+server.requestTimeout = 60000;
+server.headersTimeout = 15000;
+
+// Issue #20: graceful shutdown. SIGINT/SIGTERM -> drain: stop the telemetry poller,
+// end every tracked SSE response, abort in-flight upstream controllers, close the
+// listener, then exit 0. A bounded 5s forced-exit safety net caps the drain.
+let shuttingDown = false;
+let shutdownClean = false;
+function shutdown(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[bridge] ${sig} received — draining`);
+  clearInterval(pollTimer);
+  for (const res of sseClients) {
+    clearInterval(res.hbTimer);
+    try { res.end(); } catch {}
+  }
+  sseClients.clear();
+  for (const c of upstreamCtrls) { try { c.abort(); } catch {} }
+  upstreamCtrls.clear();
+  server.close(() => { shutdownClean = true; process.exit(0); });
+  try { server.closeIdleConnections(); } catch {} // drop idle keep-alive sockets so close() completes promptly
+  setTimeout(() => process.exit(shutdownClean ? 0 : 1), 5000); // bounded forced exit
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 server.listen(PORT, BIND_HOST, () => console.log(`realtime bridge on http://${BIND_HOST}:${PORT} (strata ${STRATA})`));

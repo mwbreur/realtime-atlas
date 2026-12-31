@@ -59,7 +59,7 @@ index 135fa89..5532c6a 100644
  
  // ---- the server's main, shared by every entry point (CPU `limbo_serve`, GPU `limbo_serve_gpu`) ----
 diff --git a/src/serve.cpp b/src/serve.cpp
-index 2b6db04..540b68e 100644
+index 2b6db04..aa6f662 100644
 --- a/src/serve.cpp
 +++ b/src/serve.cpp
 @@ -827,6 +827,10 @@ struct Job {
@@ -73,7 +73,7 @@ index 2b6db04..540b68e 100644
      size_t opening = 0;  // the first message boundary after position 0
      // set by admit()
      int slot = -1;
-@@ -1490,6 +1494,111 @@ void Service::handle_slots(const http::Request&, http::Conn& conn) {
+@@ -1490,6 +1494,114 @@ void Service::handle_slots(const http::Request&, http::Conn& conn) {
      conn.respond(200, "application/json", jinja::json_compact(arr));
  }
  
@@ -99,7 +99,7 @@ index 2b6db04..540b68e 100644
 +    Value recent = Value::array();
 +    {
 +        std::vector<const TelemEvent*> fins;
-+        for (const TelemEvent& e : telem_) if (e.event == "finished" || e.event == "aborted") fins.push_back(&e);
++        for (const TelemEvent& e : telem_) if (e.event == "finished" || e.event == "aborted" || e.event == "failed") fins.push_back(&e);
 +        std::reverse(fins.begin(), fins.end());
 +        for (size_t i = 0; i < fins.size() && i < 50; ++i) {
 +            const TelemEvent* e = fins[i];
@@ -111,6 +111,8 @@ index 2b6db04..540b68e 100644
 +            r.set("prompt_tokens", Value::integer(e->prompt_tokens));
 +            r.set("output_tokens", Value::integer(e->gen_tokens));
 +            r.set("reused", Value::integer(e->cached_tokens));
++            r.set("prompt_ms", Value::number(e->prompt_ms));
++            r.set("decode_ms", Value::number(e->decode_ms));
 +            recent.push(r);
 +        }
 +    }
@@ -177,6 +179,7 @@ index 2b6db04..540b68e 100644
 +    snap.set("recent", recent);
 +    Value activity = Value::object();
 +    activity.set("last_seq", Value::integer((long long)telem_seq_));
++    activity.set("first_seq", Value::integer(telem_.empty() ? (long long)(telem_seq_ + 1) : (long long)telem_.front().seq));  // oldest retained moment: polling clients compare it against last_seq to spot backlog loss
 +    activity.set("events", events);
 +    snap.set("activity", activity);
 +    return snap;
@@ -185,7 +188,7 @@ index 2b6db04..540b68e 100644
  // POST /slots/{id}?action=erase: the slot's tape, checkpoints and pages go.
  void Service::erase_slot(int id, http::Conn& conn) {
      Slot& s = slots_[size_t(id)];
-@@ -2068,6 +2177,10 @@ void Service::handle(const http::Request& rq, http::Conn& conn) {
+@@ -2068,6 +2180,10 @@ void Service::handle(const http::Request& rq, http::Conn& conn) {
          if (rq.method != "GET") return reply_error(conn, 405, "use GET");
          return handle_slots(rq, conn);
      }
@@ -196,7 +199,7 @@ index 2b6db04..540b68e 100644
      if (p.rfind("/slots/", 0) == 0) {
          if (rq.method != "POST") return reply_error(conn, 405, "use POST");
          char* end = nullptr;
-@@ -2111,6 +2224,7 @@ std::unique_ptr<Job> Service::prepare(const http::Request& rq, http::Conn& conn)
+@@ -2111,6 +2227,7 @@ std::unique_ptr<Job> Service::prepare(const http::Request& rq, http::Conn& conn)
      auto j = std::make_unique<Job>();
      j->t_start = now_s();
      j->rid = long(stats_.requests.load());
@@ -204,7 +207,7 @@ index 2b6db04..540b68e 100644
      j->rq = rq;
      j->conn = &conn;
      const RidScope rid_scope(rid_, j->rid);
-@@ -2545,6 +2659,14 @@ void Service::tick() {
+@@ -2545,6 +2662,14 @@ void Service::tick() {
          std::unique_ptr<Job> j = std::move(queue_[i]);
          queue_.erase(queue_.begin() + long(i));
          if (a == Admit::Started) {
@@ -219,7 +222,7 @@ index 2b6db04..540b68e 100644
              j->task = run(*j);
              jobs_.push_back(std::move(j));
          }
-@@ -2619,6 +2741,13 @@ void Service::serve(http::Server& server, const std::atomic<bool>& stop) {
+@@ -2619,6 +2744,13 @@ void Service::serve(http::Server& server, const std::atomic<bool>& stop) {
                  if (!chat) handle(rq, *in.conn);
                  else if (std::unique_ptr<Job> j = prepare(rq, *in.conn)) {
                      j->own = std::move(in.conn);
@@ -233,7 +236,7 @@ index 2b6db04..540b68e 100644
                      queue_.push_back(std::move(j));
                  }
              } catch (const std::exception& e) {
-@@ -2653,10 +2782,20 @@ Task Service::run(Job& j) {
+@@ -2653,10 +2785,20 @@ Task Service::run(Job& j) {
          return std::any_of(jobs_.begin(), jobs_.end(), [&](const std::unique_ptr<Job>& o) { return o.get() != &j && o->decoding && !o->task.done(); });
      };
  
@@ -255,27 +258,26 @@ index 2b6db04..540b68e 100644
      const bool anth = cr.anthropic;  // the /v1/messages shape: Anthropic events and message out, OpenAI deltas otherwise
  
      auto base_chunk = [&](const char* object) {
-@@ -3065,8 +3204,19 @@ Task Service::run(Job& j) {
-         std::deque<int32_t> known;
+@@ -3066,7 +3208,18 @@ Task Service::run(Job& j) {
          std::vector<int32_t> window(64);
          j.decoding = true;
-+        {  // the first sampled token: strata's `first_token` moment
-+            TelemEvent ft;
-+            ft.rid = j.rid;
-+            ft.pid = j.pub_id;
-+            ft.t = now_s() - boot_s_;
-+            ft.event = "first_token";
-+            ft.slot = j.slot;
-+            ft.first_token_s = now_s() - t_start;
-+            telem_record(ft);
-+        }
          while (!aborted) {
++            if (t >= 0 && j.telem_first_s <= 0) {  // strata's `first_token`: the moment the FIRST TOKEN WAS ACTUALLY SAMPLED (the prefill's last ask produced t), not merely decoding=true
++                TelemEvent ft;
++                ft.rid = j.rid;
++                ft.pid = j.pub_id;
++                ft.t = now_s() - boot_s_;
++                ft.event = "first_token";
++                ft.slot = j.slot;
++                ft.first_token_s = j.telem_first_s = now_s() - t_start;
++                telem_record(ft);
++            }
              ++n_gen;
 +            j.live_gen = n_gen;   // live token count for /v1/telemetry's slot row
              if (is_eog(t)) {
                  finish = "stop";
                  break;
-@@ -3163,6 +3313,15 @@ Task Service::run(Job& j) {
+@@ -3163,6 +3316,15 @@ Task Service::run(Job& j) {
          release_ckpts(ses, -1);
          stats_.tape_tokens = 0;
          ++stats_.aborted;
@@ -291,7 +293,7 @@ index 2b6db04..540b68e 100644
          if (vl_ >= 1) vline("error", vlog::fmt("backend failure: %s; slot %d reset", e.what(), j.slot), vlog::Tone::Bad);
          else if (cfg_.log) std::fprintf(stderr, "serve: backend failure: %s\n", e.what());
          if (!conn.headers_sent())
-@@ -3183,6 +3342,18 @@ Task Service::run(Job& j) {
+@@ -3183,6 +3345,18 @@ Task Service::run(Job& j) {
      if (aborted) {
          if (be_.pool().positions > 0 && tape.size() < pr.tokens.size()) cut_(int(tape.size()));  // release pages reserved for unread prompt tail
          ++stats_.aborted;
@@ -310,7 +312,7 @@ index 2b6db04..540b68e 100644
          if (vl_ >= 1)
              vline("warn", vlog::fmt("client left: prompt %s cached %s gen %s after %s  (slot %d keeps %s tokens)", vlog::thou(n_prompt).c_str(), vlog::thou(cached).c_str(),
                                      vlog::thou(n_gen).c_str(), vlog::ms((now_s() - t_start) * 1000).c_str(), j.slot, vlog::thou(long(tape.size())).c_str()),
-@@ -3194,6 +3365,20 @@ Task Service::run(Job& j) {
+@@ -3194,6 +3368,23 @@ Task Service::run(Job& j) {
      ++stats_.completed;
      vlog::note(stats_.completed.load(std::memory_order_relaxed));
      if (finish == "stop" && !msg.calls.empty()) finish = "tool_calls";
@@ -325,6 +327,9 @@ index 2b6db04..540b68e 100644
 +        fin.cached_tokens = cached;
 +        fin.gen_tokens = n_gen;
 +        fin.duration_s = now_s() - t_start;
++        fin.first_token_s = j.telem_first_s;
++        fin.prompt_ms = j.telem_first_s * 1000;                                // arrival to first token
++        fin.decode_ms = std::max(0.0, now_s() - t_start - j.telem_first_s) * 1000;  // first token to finish
 +        fin.finish = finish;
 +        telem_record(fin);
 +    }

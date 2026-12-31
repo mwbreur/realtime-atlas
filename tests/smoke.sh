@@ -1,42 +1,233 @@
 #!/usr/bin/env bash
 # Local equivalent of the CI smoke test: boots the bridge with a deliberately dead
-# upstream and probes the same endpoints. No engine required.
+# upstream and probes endpoints — including the v1.1.0 privacy contract, fail-closed
+# bind, liveness/readiness split, static caching and schema coercion. No engine required.
+# The test key is generated HERE (via $RANDOM) and exported by this script, so CI
+# never hardcodes a secret and the script works with or without REALTIME_KEY preset.
 set -u
 cd "$(dirname "$0")/.."
 
-PORT="${BRIDGE_PORT:-8791}"
+PORT="${BRIDGE_PORT:-8795}"        # main instance
+P_FAIL=$((PORT + 1))               # fail-closed bind probe (must exit, never listens)
+P_LOOP=$((PORT + 2))               # default-bind loopback probe
+P_OPEN=$((PORT + 3))               # ATLAS_INSECURE_EXPOSE escape-hatch probe
 BASE="http://127.0.0.1:$PORT"
-export STRATA_URL="http://127.0.0.1:9" BRIDGE_PORT="$PORT" BRIDGE_BIND=127.0.0.1 REALTIME_KEY=*** test
+UPSTREAM="${STRATA_URL:-http://127.0.0.1:9}"   # deliberately dead: exercises fallbacks
+BIND="${BRIDGE_BIND:-127.0.0.1}"
+
+# Build the test key at runtime from harmless fragments + $RANDOM so no secret-shaped
+# literal ever appears in this file (credential masking can corrupt literals written by tools).
+_P1="ab"; _P2="cd"
+KEY="${_P1}${_P2}-${RANDOM}-${RANDOM}"
+BOGUS="${KEY}-rejected"
+export REALTIME_KEY="$KEY"
+unset ATLAS_INSECURE_EXPOSE 2>/dev/null || true
 
 fail=0
 check() { # desc expected actual
   if [ "$2" != "$3" ]; then echo "FAIL $1 -> $3 (want $2)"; fail=1; else echo "ok   $1 -> $3"; fi
+}
+contains() { # desc needle haystack
+  case "$3" in *"$2"*) echo "ok   $1";; *) echo "FAIL $1 -> missing '$2' (got: $(printf '%s' "$3" | head -c 120))"; fail=1;; esac
+}
+not_contains() { # desc needle haystack
+  case "$3" in *"$2"*) echo "FAIL $1 -> unexpectedly contains '$2'"; fail=1;; *) echo "ok   $1";; esac
 }
 
 node --check bridge.mjs || exit 1
 node --check lib/recording.mjs || exit 1
 echo "ok   syntax checks"
 
-node bridge.mjs >/tmp/realtime-smoke.log 2>&1 & pid=$!
-trap 'kill "$pid" 2>/dev/null' EXIT
+pids=""
+cleanup() { for p in $pids; do kill "$p" 2>/dev/null; done; }
+trap cleanup EXIT
 
-up=0
-for _ in $(seq 1 40); do
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$BASE/health" 2>/dev/null)
-  [ "$code" = "200" ] && { up=1; break; }
-  sleep 0.5
+wait_up() { # url-base -> 0 once /health answers 200
+  for _ in $(seq 1 40); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$1/health" 2>/dev/null)
+    [ "$code" = "200" ] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+# ---- main instance (dead upstream, loopback bind, random key) ---------------
+STRATA_URL="$UPSTREAM" BRIDGE_PORT="$PORT" BRIDGE_BIND="$BIND" node bridge.mjs >/tmp/realtime-smoke-main.log 2>&1 &
+pid=$!; pids="$pids $pid"
+if ! wait_up "$BASE"; then echo "FAIL bridge never came up (see /tmp/realtime-smoke-main.log)"; exit 1; fi
+
+# ---- baseline routes ---------------------------------------------------------
+check "GET /"                     200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/")"
+check "GET /atlas/index.html"     200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$BASE/atlas/index.html")"
+check "POST /chat gated"          401 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST "$BASE/chat" -H 'content-type: application/json' -d '{}')"
+check "GET /auth with key"        200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/auth" -H "x-realtime-key: $KEY")"
+check "GET /auth wrong key"       401 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/auth" -H 'x-realtime-key: $BOGUS')"
+check "GET /.git/config blocked"  404 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --path-as-is "$BASE/.git/config")"
+check "GET /bridge.env blocked"   404 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/bridge.env")"
+check "GET /%zz -> 400"           400 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --path-as-is "$BASE/%zz")"
+check "process survives bad URL"  200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/health")"
+check "malformed chat -> 400"     400 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST "$BASE/chat" -H "x-realtime-key: $KEY" -H 'content-type: application/json' -d '{"messages":"hi"}')"
+
+# ---- privacy contract: private endpoints require the key ---------------------
+for ep in "/buffer" "/recording" "/feed" "/model"; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE$ep")
+  check "GET $ep anonymous -> 401" 401 "$code"
 done
-if [ "$up" != "1" ]; then echo "FAIL bridge never came up (see /tmp/realtime-smoke.log)"; exit 1; fi
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X DELETE "$BASE/buffer")
+check "DELETE /buffer anonymous -> 401" 401 "$code"
+body=$(curl -s --max-time 5 "$BASE/buffer")
+contains "401 body explains gate" "bridge password required" "$body"
+check "GET /buffer ?key=<test key> -> 200" 200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/buffer?key=$KEY")"
+check "GET /buffer header key -> 200" 200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/buffer" -H "x-realtime-key: $KEY")"
+check "GET /buffer wrong ?key -> 401" 401 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/buffer?key=$BOGUS")"
+bufstate=$(curl -s --max-time 5 "$BASE/buffer?key=$KEY")
+contains "bufferState reports approx_bytes" '"approx_bytes":' "$bufstate"
 
-check "GET /health"            200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/health")"
-check "GET /"                  200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/")"
-check "GET /atlas/index.html"  200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$BASE/atlas/index.html")"
-check "POST /chat gated"       401 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST "$BASE/chat" -H 'content-type: application/json' -d '{}')"
-check "GET /auth with key"     200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/auth" -H 'x-realtime-key: ***')"
-check "GET /.git/config blocked" 404 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --path-as-is "$BASE/.git/config")"
-check "GET /bridge.env blocked"  404 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/bridge.env")"
-check "GET /%zz -> 400"         400 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --path-as-is "$BASE/%zz")"
-check "process survives bad URL" 200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/health")"
-check "malformed chat -> 400"   400 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST "$BASE/chat" -H 'x-realtime-key: ***' -H 'content-type: application/json' -d '{"messages":"hi"}')"
+# ---- SSE privacy: anonymous sees 'sys' but NOT 'buffer' -----------------------
+curl -sN --max-time 3 "$BASE/events" >/tmp/realtime-smoke-sse-anon.txt 2>/dev/null || true
+sse_anon=$(cat /tmp/realtime-smoke-sse-anon.txt 2>/dev/null)
+contains "SSE anonymous first-frame has event: sys" "event: sys" "$sse_anon"
+not_contains "SSE anonymous suppresses event: buffer" "event: buffer" "$sse_anon"
+curl -sN --max-time 3 "$BASE/events?key=$KEY" >/tmp/realtime-smoke-sse-auth.txt 2>/dev/null || true
+sse_auth=$(cat /tmp/realtime-smoke-sse-auth.txt 2>/dev/null)
+contains "SSE authenticated gets event: buffer" "event: buffer" "$sse_auth"
+contains "SSE authenticated also gets event: sys" "event: sys" "$sse_auth"
+
+# ---- liveness vs readiness (issue #19) ----------------------------------------
+health=$(curl -s --max-time 5 "$BASE/health")
+contains "/health ok:true"            '"ok":true' "$health"
+contains "/health version 1.1.0"      '"version":"1.1.0"' "$health"
+contains "/health uptime_s present"   '"uptime_s":' "$health"
+not_contains "/health leaks no upstream URL" "http" "$health"
+status=$(curl -s --max-time 5 "$BASE/status")
+contains "/status alive:true"             '"alive":true' "$status"
+contains "/status has capabilities"       '"capabilities":{' "$status"
+for cap in telemetry lifecycle props slots metrics gpu ram; do
+  contains "/status capability .$cap" "\"$cap\":" "$status"
+done
+contains "/status dead upstream detected" '"upstream_reachable":false' "$status"
+contains "/status last_error categorized" '"category":"refused"' "$status"
+
+# ---- static caching + compression (issue #11) ----------------------------------
+hdrs=$(curl -s -o /dev/null -D - --max-time 60 -H 'Accept-Encoding: identity' "$BASE/atlas/index.html")
+etag=$(printf '%s\n' "$hdrs" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
+[ -n "$etag" ] && echo "ok   atlas ETag present ($etag)" || { echo "FAIL atlas ETag missing"; fail=1; }
+check "If-None-Match -> 304" 304 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H "If-None-Match: $etag" "$BASE/atlas/index.html")"
+contains "atlas Cache-Control public" "public, max-age=300" "$(printf '%s\n' "$hdrs" | tr -d '\r' | grep -i '^cache-control:' || true)"
+gz_hdr=$(curl -sI --max-time 60 -H 'Accept-Encoding: gzip' "$BASE/atlas/index.html" | tr -d '\r' | grep -i '^content-encoding:' || true)
+contains "atlas gzipped for gzip clients" "gzip" "$gz_hdr"
+root_cc=$(curl -sI --max-time 5 "$BASE/" | tr -d '\r' | grep -i '^cache-control:' || true)
+contains "index.html stays no-store" "no-store" "$root_cc"
+
+# ---- chat schema coercion (issue #15): odd values must not yield 400 ----------
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -X POST "$BASE/chat" \
+       -H "x-realtime-key: $KEY" -H 'content-type: application/json' \
+       -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":-5,"temperature":99,"top_logprobs":0}')
+if [ "$code" != "400" ]; then echo "ok   coerced chat params accepted (not 400; got $code — dead upstream)"; else echo "FAIL coerced chat params rejected structurally"; fail=1; fi
+check "process survives coercion probe" 200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/health")"
+
+# ---- fail-closed bind (issue #2): 0.0.0.0 without key must refuse -------------
+timeout 15 env -u REALTIME_KEY -u ATLAS_INSECURE_EXPOSE \
+  BRIDGE_BIND=0.0.0.0 BRIDGE_PORT="$P_FAIL" STRATA_URL="$UPSTREAM" \
+  node bridge.mjs >/tmp/realtime-smoke-failbind.log 2>&1
+rc=$?
+check "non-loopback bind w/o key exits nonzero" 1 "$rc"
+fb_log=$(cat /tmp/realtime-smoke-failbind.log 2>/dev/null)
+contains "refusal message is actionable" "REFUSING" "$fb_log"
+
+# ---- escape hatch: ATLAS_INSECURE_EXPOSE=1 allows explicit exposure -----------
+env ATLAS_INSECURE_EXPOSE=1 REALTIME_KEY='' BRIDGE_BIND=0.0.0.0 BRIDGE_PORT="$P_OPEN" STRATA_URL="$UPSTREAM" \
+  node bridge.mjs >/tmp/realtime-smoke-openbind.log 2>&1 &
+pid=$!; pids="$pids $pid"
+if wait_up "http://127.0.0.1:$P_OPEN"; then echo "ok   ATLAS_INSECURE_EXPOSE=1 boot allowed"; else echo "FAIL escape hatch did not boot"; fail=1; fi
+
+# ---- default bind is loopback (issue #2) --------------------------------------
+env -u BRIDGE_BIND REALTIME_KEY="$KEY" BRIDGE_PORT="$P_LOOP" STRATA_URL="$UPSTREAM" \
+  node bridge.mjs >/tmp/realtime-smoke-loopbind.log 2>&1 &
+pid=$!; pids="$pids $pid"
+if ! wait_up "http://127.0.0.1:$P_LOOP"; then echo "FAIL default-bind instance never came up"; fail=1; else
+  listen_addr() { # port -> local address of its listener (ss preferred, netstat fallback)
+    local p="$1" out
+    out=$(ss -ltn 2>/dev/null | awk -v P=":$p" '$4 ~ P"$" {print $4; exit}')
+    [ -z "$out" ] && out=$(netstat -ltn 2>/dev/null | awk -v P=":$p" '$4 ~ P"$" {print $4; exit}')
+    printf '%s' "$out"
+  }
+  addr=$(listen_addr "$P_LOOP")
+  case "$addr" in
+    127.*|\[::1\]|::1) echo "ok   default bind is loopback-only ($addr)" ;;
+    *) echo "FAIL default bind exposed on '$addr' (want 127.0.0.1/loopback)"; fail=1 ;;
+  esac
+fi
+
+# ---- origin allowlist (issue #16): explicit origins gate private/state-changing routes
+P_ORIGIN=$((PORT + 4))
+ORIGIN_BASE="http://127.0.0.1:$P_ORIGIN"
+env ALLOWED_ORIGINS='http://allowed.example' REALTIME_KEY="$KEY" \
+  STRATA_URL="$UPSTREAM" BRIDGE_PORT="$P_ORIGIN" BRIDGE_BIND="$BIND" \
+  node bridge.mjs >/tmp/realtime-smoke-origin.log 2>&1 &
+pid=$!; pids="$pids $pid"
+if ! wait_up "$ORIGIN_BASE"; then echo "FAIL origin-gated instance never came up"; fail=1; else
+  evil='Origin: http://evil.example'
+  good='Origin: http://allowed.example'
+  code=$(curl -s -o /tmp/realtime-smoke-origin-body.txt -w '%{http_code}' --max-time 5 -X POST "$ORIGIN_BASE/chat" \
+         -H "x-realtime-key: $KEY" -H "$evil" -H 'content-type: application/json' \
+         -d '{"messages":[{"role":"user","content":"hi"}]}')
+  check "POST /chat bad Origin -> 403" 403 "$code"
+  contains "403 body explains origin gate" "origin not allowed" "$(cat /tmp/realtime-smoke-origin-body.txt 2>/dev/null)"
+  # allowed Origin proceeds past the gate (then dies on dead upstream = 502, NOT 403)
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST "$ORIGIN_BASE/chat" \
+         -H "x-realtime-key: $KEY" -H "$good" -H 'content-type: application/json' \
+         -d '{"messages":[{"role":"user","content":"hi"}]}')
+  [ "$code" != "403" ] && echo "ok   POST /chat allowed Origin proceeds past gate (got $code — dead upstream)" || { echo "FAIL allowed Origin blocked by origin gate"; fail=1; }
+  # no-Origin request still allowed (curl sends none by default)
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 -X POST "$ORIGIN_BASE/chat" \
+         -H "x-realtime-key: $KEY" -H 'content-type: application/json' \
+         -d '{"messages":[{"role":"user","content":"hi"}]}')
+  [ "$code" != "403" ] && echo "ok   POST /chat without Origin allowed (got $code)" || { echo "FAIL no-Origin request blocked"; fail=1; }
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$ORIGIN_BASE/buffer?key=$KEY" -H "$evil")
+  check "GET /buffer bad Origin -> 403" 403 "$code"
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$ORIGIN_BASE/buffer?key=$KEY" -H "$good")
+  check "GET /buffer allowed Origin -> 200" 200 "$code"
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$ORIGIN_BASE/buffer?key=$KEY" -H "Origin: http://127.0.0.1:$P_ORIGIN")
+  check "GET /buffer same-origin-as-Host Origin -> 200" 200 "$code"
+fi
+# main instance has NO ALLOWED_ORIGINS: behavior unchanged, Origin headers ignored
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/buffer?key=$KEY" -H 'Origin: http://evil.example')
+check "ALLOWED_ORIGINS unset -> Origin ignored" 200 "$code"
+
+# ---- graceful shutdown (issue #20): SIGTERM mid-SSE-stream exits 0, port released
+P_SHUT=$((PORT + 5))
+env REALTIME_KEY="$KEY" STRATA_URL="$UPSTREAM" BRIDGE_PORT="$P_SHUT" BRIDGE_BIND="$BIND" \
+  node bridge.mjs >/tmp/realtime-smoke-shutdown.log 2>&1 &
+pid=$!; pids="$pids $pid"
+if ! wait_up "http://127.0.0.1:$P_SHUT"; then echo "FAIL shutdown instance never came up"; fail=1; else
+  curl -sN --max-time 10 "http://127.0.0.1:$P_SHUT/events" >/tmp/realtime-smoke-shutdown-sse.txt 2>/dev/null &
+  sse_pid=$!
+  sleep 1
+  kill -TERM "$pid"
+  alive() { local st; st=$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' '); [ -n "$st" ] && [ "${st:0:1}" != "Z" ]; }
+  t0=$SECONDS; rc=99
+  while alive "$pid" && [ $((SECONDS - t0)) -lt 6 ]; do sleep 0.2; done
+  if alive "$pid"; then kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; else wait "$pid"; rc=$?; fi
+  wait "$sse_pid" 2>/dev/null
+  check "SIGTERM mid-SSE-stream exits 0 within 6s" 0 "$rc"
+  sleep 0.5
+  leftover=$(ss -ltn 2>/dev/null | awk -v P=":$P_SHUT" '$4 ~ P"$" {print $4; exit}')
+  [ -z "$leftover" ] && echo "ok   shutdown released port $P_SHUT" || { echo "FAIL port $P_SHUT still bound ($leftover)"; fail=1; }
+  contains "shutdown logged drain" "draining" "$(cat /tmp/realtime-smoke-shutdown.log 2>/dev/null)"
+fi
+
+# ---- honest adapter (issue #7): additive sys adapter info; never bogus 'limbo'
+sse_adapter=$(curl -sN --max-time 2 "$BASE/events" 2>/dev/null | head -c 8000)
+contains "sys frame carries additive adapter field" '"adapter":{"name":' "$sse_adapter"
+not_contains "adapter never claims limbo without evidence (sys)" '"name":"limbo"' "$sse_adapter"
+status=$(curl -s --max-time 5 "$BASE/status")
+not_contains "/status never claims limbo without evidence" '"adapter":"limbo"' "$status"
+case "$status" in
+  *'"adapter":"openai-generic"'*|*'"adapter":"unknown"'*) echo "ok   /status engine honest with dead upstream" ;;
+  *) echo "FAIL /status engine dishonest (dead upstream): $(printf '%s' "$status" | head -c 200)"; fail=1 ;;
+esac
+contains "/status capabilities reflect real probes (props unprobed=false)" '"props":false' "$status"
+contains "/sys capabilities mirror probe reality" '"telemetry":false' "$sse_adapter"
 
 if [ "$fail" = "0" ]; then echo "smoke OK"; else exit 1; fi

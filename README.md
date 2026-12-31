@@ -11,7 +11,9 @@ experts per layer, weight-group breakdown, MoE routing maps).
 
 It talks to anything OpenAI-shaped. Point it at your server once — it auto-listens from
 there: SSE events stream into the page the moment you load it, and whatever answers is
-detected and labelled automatically (engine chip: `strata`, `Limbo GPU`, `llama.cpp`, …).
+labelled from positive evidence only — engine chip: `limbo`, `llama.cpp`, `ollama`, or an
+honest `openai-generic` when nothing identifies itself (#7/#17). Wire format:
+[docs/telemetry-contract.md](docs/telemetry-contract.md).
 
 <p align="center">
   <img src="assets/screenshot.png" alt="The realtime page in action" width="82%">
@@ -33,18 +35,35 @@ Point it somewhere else:
 STRATA_URL=http://myserver:8080 BRIDGE_BIND=127.0.0.1 node bridge.mjs
 ```
 
-### Password for chat (recommended whenever exposed)
+### Password, privacy & exposure (whenever the port is reachable by strangers)
 
-Observation (live feed, model rail, viewer) is open. Chat/generation endpoints accept any
-caller **unless** you set a key — so set one whenever the port is reachable by strangers:
+System panels and the viewer stay open. When `REALTIME_KEY` is set, every per-request
+surface is gated (#1):
 
 ```bash
-REALTIME_KEY=*** secret> node bridge.mjs
+REALTIME_KEY="pick-a-long-random-string" node bridge.mjs
 ```
 
-Visitors enter the key once to unlock chat; wrong/missing key → 401. Without a key set,
-*anyone who reaches the port can burn your GPU through `/chat`* — fine on localhost while
-testing, never on an exposed bind.
+- REST: `POST /chat`, `GET`/`DELETE /buffer`, `GET /recording`, `GET /feed`, `GET /model`
+  require the key via header `x-realtime-key` (timing-safe compare); wrong/missing → 401.
+- SSE: anyone may connect to `/events` anonymously but receives ONLY the public event
+  types (`sys`, `live`, heartbeat). Private types (`tok`, `buffer`, `chat_start`,
+  `chat_end`, `agent`, `agent_progress`, `agent_event`) reach only connections
+  authenticated at connect time (`?key=<value>`).
+- With no key set the bridge prints a dev-mode warning: everything is unauthenticated —
+  *anyone who reaches the port can burn your GPU through `/chat`*. Fine on localhost while
+  testing, never on an exposed bind.
+
+Fail-closed bind (#2): `BRIDGE_BIND` now defaults to `127.0.0.1`. Binding a non-loopback
+interface without a key **refuses to start** unless you explicitly set
+`ATLAS_INSECURE_EXPOSE=1`. Recommended exposed shape behind a portal reverse proxy — real
+key plus an origin allowlist (DNS-rebinding hardening, #16; mismatches get 403 BEFORE
+auth):
+
+```bash
+REALTIME_KEY="<long random string>" BRIDGE_BIND=0.0.0.0 \
+  ALLOWED_ORIGINS='https://portal.example.com' node bridge.mjs
+```
 
 ## Configuration (all env vars, all optional)
 
@@ -52,9 +71,12 @@ testing, never on an exposed bind.
 |-----------------|------------------------------------|----------------------------------------------|
 | `STRATA_URL`    | `http://127.0.0.1:8080`            | Your engine's base URL                        |
 | `BRIDGE_PORT`   | `4190`                             | Port the bridge listens on                    |
-| `BRIDGE_BIND`   | `0.0.0.0`                          | Bind address (`127.0.0.1` = local only)       |
-| `REALTIME_KEY`  | *(empty)*                          | Password gating chat/generation endpoints     |
-| `STRATA_LAUNCH` | strata launch-json path            | Strata-only extra model detail; ignored safely on other engines |
+| `BRIDGE_BIND`   | `127.0.0.1` *(changed in 1.1.0)*   | Bind address; non-loopback without a key refuses to start (#2) |
+| `REALTIME_KEY`  | *(empty)*                          | Password gating private REST routes + private SSE event types (#1) |
+| `UPSTREAM_API_KEY` | *(empty)*                       | Optional `Authorization: Bearer` passthrough to your engine (#22); never logged or echoed (alias `STRATA_API_KEY`) |
+| `ALLOWED_ORIGINS` | *(unset)*                         | Comma-separated origin allowlist; violations get 403 before auth (#16) |
+| `ATLAS_INSECURE_EXPOSE` | *(unset)*                  | Escape hatch allowing a non-loopback bind without a key (#2) |
+| `STRATA_LAUNCH` | *(unset)*                          | Optional launch-json path for extra model detail; no machine-specific default (#24) |
 
 No auto-discovery anywhere: one URL decides everything, and the header chip tells you what
 was detected from whatever actually answered.
@@ -72,12 +94,22 @@ The UI's honesty policy is baked in: anything an engine does not export is label
 The model rail always reads the *live* engine's `/props` for exact model name, quant and
 context — never hardcoded values. The viewer's storage estimator marks its bits-per-weight
 numbers (BF16 / 8-bit / 4-bit chips) explicitly as assumptions, not checkpoint readings.
+Request-feed rows are attributed by in-flight correlation only: a row this bridge proxied
+is `atlas`, everything else is `external` — no prompt-size heuristic, no ownership claim
+the engine cannot prove (#17). The viewer opens with an honesty banner ("Qwen4
+architecture reference — fixed reference view; tensor internals are synthetic") and
+capability chips driven by real probe data (#21).
 
 ## Limbo engine patch (`patches/limbo-telemetry-export.patch`)
 
 Stock Limbo exposes only aggregate Prometheus counters. This patch adds a real
 `/v1/telemetry` endpoint mirroring the lifecycle shape strata's control plane exports, which
-is what lifts Limbo to full parity. It touches exactly two files (+217 lines):
+is what lifts Limbo to full parity. It is pinned to base commit `d952b67` of
+mwbreur/Limbo and validated rebased — see [patches/README.md](patches/README.md) for the
+pin, application proofs, and the corrected lifecycle behaviours (#10/#23): `first_token`
+fires when the first token is ACTUALLY sampled, finished rows export `prompt_ms`/`decode_ms`,
+failed/aborted rows are recorded, and the snapshot carries the `first_seq`/`last_seq` window.
+It touches exactly two source files:
 
 - **`include/limbo/serve.hpp`** — new `TelemEvent` struct (seq, public request id, event kind:
   `queued → admitted → first_token → finished/failed/aborted`, slot, prompt/cached/gen token
@@ -90,7 +122,7 @@ is what lifts Limbo to full parity. It touches exactly two files (+217 lines):
   `live_gen` mirrored each decoded token; record hooks at queue entry, admission, first token
   and completion; and the HTTP route wiring for `GET /v1/telemetry`.
 
-Apply against a Limbo-engine checkout and rebuild `limbo_serve_gpu`:
+Apply against a clean checkout at the pinned base commit and rebuild `limbo_serve_gpu`:
 
 ```bash
 cd Limbo-engine
@@ -110,22 +142,44 @@ atlas/index.html        Qwen4 Neural Atlas viewer (~24 MB self-contained, includ
                         embedded sample tensors and recording schema support)
 lib/recording.mjs       qwen-atlas-v1 recording builder used for turn replay
 patches/                limbo-telemetry-export.patch (+ this README's description above)
+docs/                   telemetry-contract.md — normative v1 wire contract
+scripts/                package.sh — release tarball + sha256sums
+tests/                  smoke.sh, e2e.sh, mock-engine.mjs (reproducible suites)
 assets/                 banner, logo, screenshot
-.github/workflows/      CI: syntax checks + headless smoke test
+.github/workflows/      CI: syntax checks, smoke matrix (Node 18/20/22), mock-engine e2e, package job
 ```
 
 ## Development & CI
 
-CI runs on every push/PR: `node --check` on all JS, then boots the bridge with no upstream
-reachable and asserts `/health` → 200, static assets → 200, and that `/chat` is correctly
-gated with 401 when `REALTIME_KEY` is set. Local equivalent:
+Everything below runs locally and in CI — no live engine, no portal, and no secrets in the
+workflow (test keys are generated at runtime from `$RANDOM` fragments):
 
 ```bash
-bash tests/smoke.sh
+bash tests/smoke.sh    # dead-upstream suite: adapter fallbacks, privacy gates,
+                      # fail-closed bind, liveness/readiness, caching, schema coercion
+bash tests/e2e.sh      # mock-engine end-to-end: live streaming chat, SSE privacy,
+                       # turn buffer, recording build, negative auth paths
+bash scripts/package.sh  # release artifacts: dist-staging/*.tar.gz + sha256sums.txt
 ```
 
-Full end-to-end verification (browser, live engine) lives outside the repo since it depends
-on a running server and portal deployment.
+CI runs both suites on every push/PR across Node 18/20/22 and uploads the packaged
+tarball + checksums as the `realtime-atlas-dist` artifact. Browser-level checks against a
+live engine remain optional and live outside the repo.
+
+## Operations
+
+- **Liveness vs readiness** (#19): `GET /health` reports only THIS process
+  (`{ok, uptime_s, engine, version}`) and never mentions or echoes the upstream URL.
+  `GET /status` reports readiness: `upstream_reachable`, `adapter`, poll age, and
+  `last_error` as a category string only — `timeout`, `refused`, `http_<code>` or `parse` —
+  never stack traces or internal URLs.
+- **Graceful shutdown** (#20): SIGINT/SIGTERM drain — new requests get 503 while draining,
+  the telemetry poller stops, tracked SSE responses end, in-flight upstream calls are
+  aborted, and exit lands within a bounded 5 s safety net. Explicit HTTP budgets: 60 s
+  request timeout, 15 s headers timeout.
+- **Performance** (#11): static responses carry weak ETags (`If-None-Match` → 304) and gzip
+  for text-ish payloads over 4 KB; bundled atlas/assets get a short public cache while
+  stateful endpoints stay `no-store`.
 
 ## License
 

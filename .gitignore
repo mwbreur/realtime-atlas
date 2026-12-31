@@ -11,6 +11,10 @@ bridge.log.prev
 node_modules/
 npm-debug.log*
 
+# release artifacts (scripts/package.sh output)
+dist-staging/
+*.tar.gz
+
 # editor/OS noise
 .DS_Store
 *.swp
