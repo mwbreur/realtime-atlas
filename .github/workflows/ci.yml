@@ -30,7 +30,7 @@ jobs:
           STRATA_URL: http://127.0.0.1:9   # deliberately dead: exercises adapter fallback
           BRIDGE_PORT: '8790'
           BRIDGE_BIND: 127.0.0.1
-          REALTIME_KEY: *** test
+          REALTIME_KEY: "*** test"
         run: |
           node bridge.mjs & echo $! > bridge.pid
           for i in $(seq 1 30); do
