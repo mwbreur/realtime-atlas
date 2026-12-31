@@ -33,7 +33,7 @@ const PORT = Number(process.env.BRIDGE_PORT || 4190);
 // generations require the bridge password (REALTIME_KEY in bridge.env).
 // Empty key = no gate (local dev only). Read-only endpoints stay open.
 const KEY = process.env.REALTIME_KEY || '';
-const LAUNCH_JSON = process.env.STRATA_LAUNCH || '/home/michiel/.local/state/strata/launch/gsq-rco-iq3_xxs-100k.json';
+const LAUNCH_JSON = process.env.STRATA_LAUNCH || '';
 
 // ---- engine adapter --------------------------------------------------------
 // Strata exports rich /v1/telemetry. Unpatched Limbo returns 404 there and only
