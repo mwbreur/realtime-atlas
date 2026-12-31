@@ -18,7 +18,7 @@
 import http from 'node:http';
 // Request ids seen as "in flight" in telemetry — lets us mark the page's own chat
 // requests; everything else on :8080 is real work happening elsewhere (e.g. this agent chat).
-const inflight = new Map(); // request id → { at, preview }
+const inflight = new Map(); // full upstream request id → { at, preview }
 const agentInflight = new Map(); // agent request id → admitted time (for elapsed tracking)
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
@@ -364,6 +364,7 @@ async function handleChat(req, res) {
       finished: null, sealed: false,
     };
     buffer.active = turn;
+    const requestMeta = { at: Date.now() / 1000, preview: turn.preview };
     broadcastBuffer();
 
     const ac = new AbortController();
@@ -379,7 +380,6 @@ async function handleChat(req, res) {
       if (!up.ok || !up.body) { buffer.active = null; broadcastBuffer(); res.writeHead(502); return res.end('{"error":"strata upstream"}'); }
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'Connection': 'keep-alive' });
       broadcast('chat_start', { at: Date.now() / 1000, model: payload.model, prompt_preview: turn.preview });
-      inflight.set('__pending', { at: Date.now() / 1000, preview: turn.preview });
 
       const finish = extra => {
         if (done) return; done = true;
@@ -415,11 +415,12 @@ async function handleChat(req, res) {
             if (!ch) continue;
             // Track strata's request id so telemetry can mark this row as "atlas".
             if (j.id && !trackedId) {
-              trackedId = String(j.id).split('-').pop();
-              const meta = inflight.get('__pending');
-              if (meta) { inflight.set(trackedId, meta); inflight.delete('__pending'); }
-              // prune: keep the map bounded
-              if (inflight.size > 50) { for (const k of inflight.keys()) { if (k !== trackedId && Date.now() / 1000 - (inflight.get(k)?.at || 0) > 300) inflight.delete(k); } }
+              trackedId = String(j.id);
+              // Keep the full public ID: telemetry exports this exact value. Metadata is
+              // request-local, so interleaved chats cannot claim one another's preview.
+              inflight.set(trackedId, requestMeta);
+              // Hard cap retained correlation entries even during sustained traffic.
+              while (inflight.size > 100) inflight.delete(inflight.keys().next().value);
             }
             const d = ch.delta || {};
             const lp = ch.logprobs;
