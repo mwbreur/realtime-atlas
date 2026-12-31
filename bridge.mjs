@@ -464,7 +464,17 @@ async function serveStatic(req, res) {
 
 // Bind host: portal nginx (192.168.1.2 container) proxies /unsloth/realtime/ here, so
 // this is publicly reachable. Read-only endpoints stay open; POST /chat requires REALTIME_KEY.
-const BIND_HOST = process.env.BRIDGE_BIND || '0.0.0.0';
+const BIND_HOST = process.env.BRIDGE_BIND || '127.0.0.1';
+const normalizedBindHost = BIND_HOST.toLowerCase().replace(/^\\[|\\]$/g, '');
+const bindOctets = normalizedBindHost.split('.');
+const isLoopbackBind = normalizedBindHost === 'localhost'
+  || normalizedBindHost === '::1'
+  || (bindOctets.length === 4 && bindOctets[0] === '127'
+    && bindOctets.every(part => /^\\d+$/.test(part) && Number(part) <= 255));
+if (!KEY && !isLoopbackBind) {
+  console.error('[bridge] refusing non-loopback bind without REALTIME_KEY; set a key or bind to 127.0.0.1');
+  process.exit(1);
+}
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   if (url.pathname === '/events') {
