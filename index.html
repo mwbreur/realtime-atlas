@@ -204,17 +204,20 @@ let lastCaptureId = null;
 let pendingAutoReplay = null; // buffered turn id waiting for a free atlas slot
 
 // ---- SSE connection ----
+// One malformed frame must not kill event handling: every JSON-parsing listener
+// goes through this guarded dispatcher.
+function sseHandler(fn) { return e => { try { fn(JSON.parse(e.data)); } catch {} }; }
 function connect() {
   const es = new EventSource('events');
   es.onopen = () => { $('dot').classList.remove('off'); $('connstate').textContent = 'live'; };
   es.onerror = () => { $('dot').classList.add('off'); $('connstate').textContent = 'reconnecting…'; };
-  es.addEventListener('sys', e => renderSys(JSON.parse(e.data)));
-  es.addEventListener('tok', e => renderTok(JSON.parse(e.data)));
-  es.addEventListener('buffer', e => onBuffer(JSON.parse(e.data)));
-  es.addEventListener('agent', e => onAgentEvent(JSON.parse(e.data)));
-  es.addEventListener('agent_progress', e => onAgentProgress(JSON.parse(e.data)));
-  es.addEventListener('agent_event', e => onPulse(JSON.parse(e.data)));
-  es.addEventListener('live', e => onLive(JSON.parse(e.data)));
+  es.addEventListener('sys', sseHandler(renderSys));
+  es.addEventListener('tok', sseHandler(renderTok));
+  es.addEventListener('buffer', sseHandler(onBuffer));
+  es.addEventListener('agent', sseHandler(onAgentEvent));
+  es.addEventListener('agent_progress', sseHandler(onAgentProgress));
+  es.addEventListener('agent_event', sseHandler(onPulse));
+  es.addEventListener('live', sseHandler(onLive));
   es.addEventListener('chat_start', e => {
     logline('▶ generation started — capturing into buffer');
     $('transcript').innerHTML=''; $('ladder').innerHTML=''; genCount=0;
@@ -230,7 +233,7 @@ function connect() {
   });
 }
 
-function fmt(n){ return n>=1e9?(n/1e9).toFixed(1)+'G':n>=1e6?(n/1e6).toFixed(1)+'M':(n/1e3).toFixed(0)+'k'; }
+function fmt(n){ n = Number(n); if (!Number.isFinite(n)) return '—'; return n>=1e9?(n/1e9).toFixed(1)+'G':n>=1e6?(n/1e6).toFixed(1)+'M':(n/1e3).toFixed(0)+'k'; }
 
 // Engine identity comes from the bridge (strata telemetry probe, else the engine's
 // own build_info in /props). Never claim "strata" when another engine answers.
@@ -244,7 +247,7 @@ function setEngineBadge(key) {
   $('engine').textContent = 'engine: ' + (ENGINE_LABELS[key] || base || 'unknown');
   // The agent chip promise depends on what this engine exports per-request.
   if (!lastAgentEvent) {
-    const label = ENGINE_LABELS[key] || base;
+    const label = esc(ENGINE_LABELS[key] || base); // key-derived: never interpolate raw into innerHTML
     if (key === 'strata' || lastLifecycle) $('agent-tx').innerHTML = '<b>This conversation:</b> waiting for ' + label + ' activity…';
     else $('agent-tx').innerHTML = '<b>This conversation:</b> ' + label + ' does not export per-request lifecycle — only aggregate counters (totals below, rows in feed)';
   }
@@ -259,10 +262,10 @@ function renderSys(t) {
     $('gpu-util-bar').style.width = dev.util + '%';
     $('gpu-tp').textContent = dev.temp + '°C · ' + Math.round(dev.power||0) + '/' + Math.round(dev.power_limit||0) + 'W';
     $('gpu-pw-bar').style.width = (100*(dev.power||0)/(dev.power_limit||1)) + '%';
-    $('vram').textContent = fmt(dev.mem_used) + ' / ' + fmt(dev.mem_total);
-    $('vram-bar').style.width = (100*dev.mem_used/dev.mem_total) + '%';
+    $('vram').textContent = (dev.mem_used != null ? fmt(dev.mem_used) : '—') + ' / ' + (dev.mem_total ? fmt(dev.mem_total) : '—');
+    $('vram-bar').style.width = (dev.mem_total ? Math.max(0, Math.min(100, 100*dev.mem_used/dev.mem_total)) : 0) + '%';
   }
-  if (t.ram) { $('ram').textContent = fmt(t.ram.used) + ' / ' + fmt(t.ram.total); $('ram-bar').style.width = (100*t.ram.used/t.ram.total)+'%'; }
+  if (t.ram) { $('ram').textContent = (t.ram.used != null ? fmt(t.ram.used) : '—') + ' / ' + (t.ram.total ? fmt(t.ram.total) : '—'); $('ram-bar').style.width = (t.ram.total ? Math.max(0, Math.min(100, 100*t.ram.used/t.ram.total)) : 0)+'%'; }
   if (t.work) $('work').textContent = t.work.active + ' / ' + t.work.queued;
   if (t.totals) $('toks').textContent = fmt(t.totals.output_tokens||0);
   // model line comes from /model (exact file + quant); telemetry only as fallback when unset
@@ -302,10 +305,11 @@ function onAgentEvent(ev) {
     while (agentFinished.length > 8) agentFinished.pop();
   }
   const speed = ev.decode_ms ? ((ev.output_tokens/(ev.decode_ms/1000))).toFixed(1) + ' tok/s' : '';
-  $('agent-tx').innerHTML = '<b>This conversation:</b> ' + fmt(ev.prompt_tokens) + '-token prompt · generated <b>' + ev.output_tokens + '</b> tokens'
+  $('agent-tx').innerHTML = '<b>This conversation:</b> ' + fmt(ev.prompt_tokens) + '-token prompt · generated <b>' + (Number(ev.output_tokens)||0) + '</b> tokens'
     + (speed ? ' at <b>' + speed + '</b>' : '') + ' · ' + esc(ago(ev.at)) + (ev.state === 'running' ? ' · <span style="color:#ffb347">running…</span>' : ' · done');
   if (ev.state === 'done' && !agentTurnSeen.has(ev.id)) {
     agentTurnSeen.add(ev.id);
+    if (agentTurnSeen.size > 200) agentTurnSeen.delete(agentTurnSeen.values().next().value); // cap: evict oldest (Set iterates insertion-order)
     logline('💬 agent turn #' + ev.id + ': ' + ev.output_tokens + ' tokens — viewable in atlas');
     if ($('auto-agent').checked) replayAgentLive(true);
   }
@@ -360,7 +364,7 @@ async function replayAgentLive(silent) {
       logline('💬 ' + (recording.note || 'no per-request export from this engine'));
       return;
     }
-    frame.contentWindow.postMessage({ type: 'atlas-recording', recording, title: 'This conversation · agent turn' }, '*');
+    frame.contentWindow.postMessage({ type: 'atlas-recording', recording, title: 'This conversation · agent turn' }, window.location.origin);
     $('atlas-status').textContent = 'THIS CONVERSATION · ' + recording.count + ' steps — REAL token counts/speed from ' + (ENGINE_LABELS[currentEngine] || currentEngine || 'engine') + ' telemetry; step content is placeholder (non-proxy traffic exports no text)';
     logline('💬 loaded this conversation into atlas (' + recording.count + ' steps' + (silent ? ', auto' : '') + ')');
   } catch (e) {
@@ -378,7 +382,7 @@ function renderTok(ev) {
   const best = ev.tokens[0];
   const label = document.createElement('div');
   label.className = 'tok-label';
-  label.textContent = best.tok.replace(/ /g, '␣').slice(0, 12);
+  label.textContent = String(best.tok ?? '').replace(/ /g, '␣').slice(0, 12);
   row.appendChild(label);
 
   const bars = document.createElement('div');
@@ -395,7 +399,7 @@ function renderTok(ev) {
   const info = document.createElement('div');
   info.className = 'pct';
   const runnerUp = top[1];
-  info.textContent = (best.p*100).toFixed(1) + '%' + (runnerUp ? ' vs ' + runnerUp.tok.slice(0,8) : '');
+  info.textContent = (Number(best.p)*100).toFixed(1) + '%' + (runnerUp ? ' vs ' + String(runnerUp.tok || '').slice(0,8) : '');
   row.appendChild(info);
 
   const ladder = $('ladder') || document.getElementById('ladder');
@@ -416,7 +420,7 @@ function renderTok(ev) {
   if (tr) {
     const span = document.createElement('span');
     span.className = ev.channel === 'thinking' ? 'thinking' : 'answer';
-    span.textContent = best.tok;
+    span.textContent = best.tok || '';
     tr.appendChild(span);
     tr.scrollTop = tr.scrollHeight;
   }
@@ -449,7 +453,7 @@ function renderBuffer(s) {
   }
   if (!s.capturing) lastCaptureId = null;
   if (s.capturing) {
-    activeEl.textContent = '● capturing turn #' + s.active.id + ' — “' + s.active.preview.slice(0,80) + '” · ' + genCount + ' tokens so far…';
+    activeEl.textContent = '● capturing turn #' + s.active.id + ' — “' + (s.active.preview || '').slice(0,80) + '” · ' + genCount + ' tokens so far…';
   } else if (!s.turns.length) {
     activeEl.textContent = 'Buffer holds ONLY turns sent from this page (the prompt box above). Turns from other clients — like the agent chat behind you — never enter the buffer; they appear as REAL lifecycle rows in the Live work feed and the 💬 chip above.';
   } else {
@@ -462,11 +466,13 @@ function renderBuffer(s) {
   }
   let html = '';
   for (const t of s.turns) {
+    const tid = Number(t.id) || 0;          // coerce ids/values: server-sourced, rendered into HTML + attributes
+    const steps = Number(t.steps) || 0;
     html += '<div class="turn-row">'
-      + '<span style="color:#4be3a2;font-size:11.5px;font-weight:700;white-space:nowrap">#' + t.id + ' · ' + t.steps + ' tok</span>'
+      + '<span style="color:#4be3a2;font-size:11.5px;font-weight:700;white-space:nowrap">#' + tid + ' · ' + steps + ' tok</span>'
       + '<span class="pv">“' + esc(t.preview) + '”</span>'
       + '<span class="meta">' + ago(t.finished || t.started) + (t.buildable ? '' : ' · too short') + '</span>'
-      + (t.buildable ? '<button type="button" data-turn="' + t.id + '">▶ view</button>' : '')
+      + (t.buildable ? '<button type="button" data-turn="' + tid + '">▶ view</button>' : '')
       + '</div>';
   }
   turnsEl.innerHTML = html;
@@ -474,7 +480,7 @@ function renderBuffer(s) {
     b.addEventListener('click', () => replayTurn(Number(b.dataset.turn), false));
   }
 }
-function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
+function esc(s){ return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 function onBuffer(s) { renderBuffer(s); }
 
 // ---- fullscreen toggle (same iframe, no reload) ----
@@ -506,7 +512,7 @@ async function replayTurn(id, silent) {
     const rr = await fetch('recording?turn=' + id);
     if (!rr.ok) throw new Error((await rr.json().catch(() => ({}))).error || rr.status);
     const recording = await rr.json();
-    frame.contentWindow.postMessage({ type: 'atlas-recording', recording, title: 'Turn #' + id + ' · captured live' }, '*');
+    frame.contentWindow.postMessage({ type: 'atlas-recording', recording, title: 'Turn #' + id + ' · captured live' }, window.location.origin);
     $('atlas-status').textContent = 'turn #' + id + ' — ' + recording.count + ' tokens replaying (real token IDs + top-k probs; tensor internals synthetic)';
     logline('▶ replayed buffered turn #' + id + (silent ? ' (auto)' : ''));
   } catch (e) {
@@ -540,15 +546,19 @@ function renderFeed(rows){
       + '<span style="flex:1;color:#cbd5e1;font-size:11.5px">'
       + fmt(r.output_tokens||0) + ' tok · prompt ' + fmt(r.prompt_tokens||0)
       + (r.reused ? ' (' + fmt(r.reused) + ' cached)' : '')
-      + ' · ' + speed + ' t/s' + (r.preview ? ' · “' + esc(r.preview).slice(0,48) + '”' : '') + '</span>'
+      + ' · ' + speed + ' t/s' + (r.preview ? ' · “' + esc(String(r.preview).slice(0,48)) + '”' : '') + '</span>'
       + '<span style="color:#64748b;font-size:10.5px;white-space:nowrap">' + ago(r.time) + '</span>'
       + '</div>';
   }
   feed.innerHTML = html;
 }
-async function pollFeed(){ try { const rr = await fetch('feed'); if (!rr.ok) return; renderFeed((await rr.json()).rows); } catch {} }
+// Poll health: consecutive failures surface as a visible offline state instead of silence.
+let pollFailCount = 0;
+function pollHealthy(){ if (pollFailCount) { pollFailCount = 0; $('dot').classList.remove('off'); $('connstate').textContent = 'live'; } }
+function pollStale(){ pollFailCount++; if (pollFailCount >= 3) { $('dot').classList.add('off'); $('connstate').textContent = 'offline — retrying'; } }
+async function pollFeed(){ try { const rr = await fetch('feed'); if (!rr.ok) throw new Error('HTTP ' + rr.status); pollHealthy(); renderFeed((await rr.json()).rows); } catch { pollStale(); } }
 setInterval(pollFeed, 2000); pollFeed();
-async function pollBuffer(){ try { const rr = await fetch('buffer'); if (!rr.ok) return; renderBuffer(await rr.json()); } catch {} }
+async function pollBuffer(){ try { const rr = await fetch('buffer'); if (!rr.ok) throw new Error('HTTP ' + rr.status); pollHealthy(); renderBuffer(await rr.json()); } catch { pollStale(); } }
 setInterval(pollBuffer, 4000); pollBuffer();
 
 // ---- submit ----
@@ -591,7 +601,16 @@ $('form').addEventListener('submit', async e => {
   try {
     const rr = await fetch('chat', { method:'POST', headers:{'Content-Type':'application/json','x-realtime-key':k}, body: JSON.stringify({ messages:[{role:'user',content:p}], max_tokens:160 }) });
     if (rr.status === 401) { sessionStorage.removeItem('rt-key'); setGate(false); logline('✗ bridge password required or wrong — page re-locked'); }
-    else if (k) sessionStorage.setItem('rt-key', k);
+    else if (!rr.ok) {
+      let msg = ''; try { msg = (await rr.json()).error || ''; } catch {}
+      logline('✗ chat not accepted (HTTP ' + rr.status + (msg ? ': ' + esc(msg) : '') + ') — nothing sent, retry');
+    } else {
+      if (k) sessionStorage.setItem('rt-key', k); // key remembered ONLY once the bridge accepted the request (2xx)
+      // Optimistic busy state: if the chat_start SSE event is dropped, the UI still shows capturing.
+      $('atlas-stage').classList.add('capturing');
+      if (!atlasLoading) $('atlas-status').textContent = '● capturing — prompt accepted, waiting for first token…';
+      $('buf-active').textContent = '● prompt sent — generation starting…';
+    }
   } catch (err) { logline('✗ bridge error: ' + err); }
   $('go').disabled = false;
 });
@@ -609,7 +628,7 @@ $('form').addEventListener('submit', async e => {
     const el = $('modelname');
     el.dataset.rich = '1';
     if (m.model_path) el.title = m.model_path; // hover: the exact file actually loaded
-    el.innerHTML = '<b>Loaded model:</b> ' + parts.join(' · ') + (m.arch ? '<br><span style="color:#64748b">' + m.arch + '</span>' : '');
+    el.innerHTML = '<b>Loaded model:</b> ' + esc(parts.join(' · ')) + (m.arch ? '<br><span style="color:#64748b">' + esc(m.arch) + '</span>' : '');
   } catch {}
 })();
 

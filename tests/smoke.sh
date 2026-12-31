@@ -33,5 +33,10 @@ check "GET /"                  200 "$(curl -s -o /dev/null -w '%{http_code}' --m
 check "GET /atlas/index.html"  200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$BASE/atlas/index.html")"
 check "POST /chat gated"       401 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST "$BASE/chat" -H 'content-type: application/json' -d '{}')"
 check "GET /auth with key"     200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/auth" -H 'x-realtime-key: ***')"
+check "GET /.git/config blocked" 404 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --path-as-is "$BASE/.git/config")"
+check "GET /bridge.env blocked"  404 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/bridge.env")"
+check "GET /%zz -> 400"         400 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --path-as-is "$BASE/%zz")"
+check "process survives bad URL" 200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/health")"
+check "malformed chat -> 400"   400 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST "$BASE/chat" -H 'x-realtime-key: ***' -H 'content-type: application/json' -d '{"messages":"hi"}')"
 
 if [ "$fail" = "0" ]; then echo "smoke OK"; else exit 1; fi

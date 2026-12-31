@@ -2,6 +2,38 @@
 
 All notable changes to this project are documented here. Format follows Keep a Changelog.
 
+## [1.0.1] - 2026-12-31
+
+Security & robustness hardening after a full bug-hunt pass (all findings verified by
+execution before fixing; smoke suite extended from 6 to 11 probes).
+
+### Fixed
+- **Three unauthenticated crash paths** (malformed `Host`/URL → `URIError`/`TypeError` on
+  bad percent-encoding, non-array `messages`): request handler now validates URL parsing,
+  `serveStatic` guards `decodeURIComponent`, `/chat` validates `messages` is an array, plus
+  process-level `unhandledRejection`/`uncaughtException` guards so one bad request can no
+  longer kill the bridge.
+- **Dotfile exposure**: static server now rejects any path segment starting with `.`
+  (`/.git/*`, `bridge.env`, etc. → 404); traversal clamp retained.
+- **XSS in the page**: engine-provided strings (`/model` parts, unknown-engine badge label)
+  escaped before `innerHTML`; `esc()` extended to `> " '`; ids coerced numeric before HTML
+  attributes; feed previews sliced before escaping.
+- **Timing-safe password comparison** (`crypto.timingSafeEqual`) for both `/chat` gate and
+  `/auth`.
+- **Chat proxy durability**: request bodies accumulated as Buffers (multi-byte UTF-8 split
+  across chunks no longer corrupts prompts), 413 instead of bare reset on oversize,
+  45 s inactivity watchdog on the upstream stream, upstream body released on early `[DONE]`,
+  error responses never written after end, no internal error strings leaked to clients.
+- **Resource leaks**: SSE clients capped/dropped when stalled (>1 MB backpressure) or dead,
+  `agentInflight` TTL-pruned, `__pending` inflight slot cleaned on failure, telemetry poller
+  made non-reentrant (no overlapping runs corrupting seq watermarks).
+- **Page reliability**: all SSE frames parsed through a guarded dispatcher, chat POST
+  failures surfaced (key stored only on 2xx, optimistic busy state), poll staleness indicator
+  after 3 failed polls, NaN/'—' guards for missing GPU/RAM/token fields, `postMessage`
+  targets same-origin instead of `*`, agent-seen set capped at 200.
+- Minor: `/health` no longer echoes the internal upstream URL; invalid `BRIDGE_PORT` falls
+  back to 4190; non-finite logprobs collapse to 0 in recording trim.
+
 ## [1.0.0] - 2026-12-31
 
 First public release. Everything below was built and verified same-day against a live

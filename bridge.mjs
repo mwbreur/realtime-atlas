@@ -16,6 +16,7 @@
 //   GET    /feed         labeled recent requests from strata telemetry
 // Static files served from this directory (index.html etc.).
 import http from 'node:http';
+import { timingSafeEqual } from 'node:crypto';
 // Request ids seen as "in flight" in telemetry — lets us mark the page's own chat
 // requests; everything else on :8080 is real work happening elsewhere (e.g. this agent chat).
 const inflight = new Map(); // request id → { at, preview }
@@ -27,12 +28,23 @@ import { buildRecording, trimStrataEntries, fnv, VOCAB } from './lib/recording.m
 
 const ROOT = fileURLToPath(new URL('.', import.meta.url));
 const STRATA = process.env.STRATA_URL || 'http://127.0.0.1:8080';
-const PORT = Number(process.env.BRIDGE_PORT || 4190);
+// Process-level guards: never die on stray rejections/exceptions.
+process.on('unhandledRejection', e => console.error('[bridge] unhandled rejection:', e?.message || e));
+process.on('uncaughtException', e => console.error('[bridge] uncaught exception:', e?.message || e));
+
+const pn = Number(process.env.BRIDGE_PORT || 4190);
+const PORT = Number.isFinite(pn) && pn > 0 && pn < 65536 ? pn : 4190;
 
 // Password gate for POST /chat — the page is public through portal nginx, so
 // generations require the bridge password (REALTIME_KEY in bridge.env).
 // Empty key = no gate (local dev only). Read-only endpoints stay open.
 const KEY = process.env.REALTIME_KEY || '';
+// Timing-safe key compare (both gate sites share this helper).
+function keyOk(hdr) {
+  if (!KEY) return true;
+  const a = Buffer.from(String(hdr || '')), b = Buffer.from(KEY);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 const LAUNCH_JSON = process.env.STRATA_LAUNCH || '/home/michiel/.local/state/strata/launch/gsq-rco-iq3_xxs-100k.json';
 
 // ---- engine adapter --------------------------------------------------------
@@ -162,6 +174,9 @@ function sealTurn(t) {
 let latestSys = null;
 async function pollTelemetry() {
   try {
+    // TTL prune: 'admitted' entries whose 'finished' never arrived must not leak.
+    const nowS = Date.now() / 1000;
+    for (const [id, at] of agentInflight) if (nowS - (at || 0) > 600) agentInflight.delete(id);
     const r = await fetch(`${STRATA}/v1/telemetry`, { signal: AbortSignal.timeout(4000) });
     let t;
     if (!r.ok) {
@@ -332,19 +347,33 @@ let lastBusy = false;
 const sseClients = new Set();
 function broadcast(event, data) {
   const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const res of sseClients) { try { res.write(msg); } catch {} }
+  for (const res of sseClients) {
+    if (res.writableEnded || res.destroyed) { sseClients.delete(res); continue; }
+    if (res.writableLength > 1_000_000) { sseClients.delete(res); try { res.end(); } catch {} continue; }
+    try { res.write(msg); } catch { sseClients.delete(res); try { res.end(); } catch {} }
+  }
 }
 
-setInterval(() => pollTelemetry().catch(() => {}), 500);
+// Reentrancy guard: a slow poll must not overlap the next tick (seq watermarks).
+let polling = false;
+setInterval(() => {
+  if (polling) return;
+  polling = true;
+  pollTelemetry().catch(() => {}).finally(() => { polling = false; });
+}, 500);
 
 // ---- chat proxy with logprob extraction + turn buffering ----
 async function handleChat(req, res) {
-  let body = '';
-  req.on('data', c => { body += c; if (body.length > 1e6) req.destroy(); });
+  req.on('error', () => {});
+  const chunks = [];
+  let bytes = 0;
+  // Accumulate Buffers so multi-byte UTF-8 split across chunks decodes intact.
+  req.on('data', c => { bytes += c.length; if (bytes > 1e6) { res.writeHead(413, { 'Content-Type': 'application/json' }); try { res.end('{"error":"body too large"}'); } catch {} req.destroy(); return; } chunks.push(c); });
   req.on('end', async () => {
     let parsed;
-    try { parsed = JSON.parse(body); } catch { res.writeHead(400); return res.end('{"error":"bad json"}'); }
-    const promptText = String(parsed.messages?.map(m => m.content).join('\n') || '');
+    try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { res.writeHead(400); return res.end('{"error":"bad json"}'); }
+    if (!Array.isArray(parsed.messages)) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end('{"error":"messages must be an array"}'); }
+    const promptText = parsed.messages.map(m => String(m?.content ?? '')).join('\n');
     const payload = {
       model: parsed.model || undefined,
       messages: parsed.messages,
@@ -368,6 +397,9 @@ async function handleChat(req, res) {
 
     const ac = new AbortController();
     let done = false;
+    let idleT = null;
+    // Inactivity watchdog: no upstream chunk for 45s aborts the proxy.
+    const armIdle = () => { clearTimeout(idleT); idleT = setTimeout(() => { done = true; ac.abort(); }, 45000); };
     // Detect client disconnect on the RESPONSE stream: on Node 22, req 'close'
     // fires as soon as the request body is fully read — not when the peer leaves.
     res.on('close', () => { if (!done && !res.writableEnded) { ac.abort(); if (buffer.active === turn) { buffer.active = null; broadcastBuffer(); } } });
@@ -376,6 +408,7 @@ async function handleChat(req, res) {
       const up = await fetch(`${STRATA}/v1/chat/completions`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: ac.signal,
       });
+      armIdle();
       if (!up.ok || !up.body) { buffer.active = null; broadcastBuffer(); res.writeHead(502); return res.end('{"error":"strata upstream"}'); }
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'Connection': 'keep-alive' });
       broadcast('chat_start', { at: Date.now() / 1000, model: payload.model, prompt_preview: turn.preview });
@@ -383,6 +416,7 @@ async function handleChat(req, res) {
 
       const finish = extra => {
         if (done) return; done = true;
+        clearTimeout(idleT);
         if (turn.raw.length) sealTurn(turn);
         else if (buffer.active === turn) { buffer.active = null; broadcastBuffer(); }
         // Local request log — feeds /feed + synthetic recent rows when the engine
@@ -402,13 +436,14 @@ async function handleChat(req, res) {
       let buf = '';
       let trackedId = null;
       for await (const chunk of up.body) {
+        armIdle(); // reset inactivity watchdog per chunk
         buf += dec.decode(chunk, { stream: true });
         let i;
         while ((i = buf.indexOf('\n')) >= 0) {
           const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
           if (!line.startsWith('data:')) continue;
           const payloadStr = line.slice(5).trim();
-          if (payloadStr === '[DONE]') { finish(); try { res.end(); } catch {} return; }
+          if (payloadStr === '[DONE]') { finish(); try { res.end(); } catch {}; ac.abort(); return; } // abort after end: release upstream body
           try {
             const j = JSON.parse(payloadStr);
             const ch = j.choices?.[0];
@@ -441,18 +476,26 @@ async function handleChat(req, res) {
       finish();
       try { res.end(); } catch {}
     } catch (e) {
-      if (!done && buffer.active === turn) { buffer.active = null; broadcastBuffer(); }
-      if (!res.headersSent) res.writeHead(502);
-      res.end(`{"error":"bridge failed","detail":${JSON.stringify(String(e))}}`);
+      console.error('[bridge] chat upstream fail:', e?.message);
+      inflight.delete('__pending');
+      clearTimeout(idleT);
+      if (done) { try { res.end(); } catch {} return; } // idle-timeout/client-close: benign
+      if (buffer.active === turn) { buffer.active = null; broadcastBuffer(); }
+      if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json' });
+      try { res.end('{"error":"bridge failed"}'); } catch {} // never write after end
     }
   });
 }
 
 // ---- static files ----
 async function serveStatic(req, res) {
-  const urlPath = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+  let urlPath;
+  try { urlPath = decodeURIComponent(new URL(req.url, 'http://x').pathname); }
+  catch { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end('{"error":"bad request url"}'); }
   let p = normalize(urlPath).replace(/^(\.\.[/\\])+/, '');
   if (p === '/' || p === '') p = '/index.html';
+  // Never expose dotfiles (.git, .env-style) or the bridge secret file.
+  if (p.split('/').some(seg => seg.startsWith('.') || seg === 'bridge.env')) { res.writeHead(404); return res.end('not found'); }
   const file = join(ROOT, p);
   if (!file.startsWith(ROOT)) { res.writeHead(403); return res.end(); }
   try {
@@ -466,7 +509,10 @@ async function serveStatic(req, res) {
 // this is publicly reachable. Read-only endpoints stay open; POST /chat requires REALTIME_KEY.
 const BIND_HOST = process.env.BRIDGE_BIND || '0.0.0.0';
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host}`);
+  res.on('error', () => {}); // destroyed streams must never emit unhandled 'error'
+  let url;
+  try { url = new URL(req.url, `http://${req.headers.host}`); }
+  catch { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end('{"error":"bad request url"}'); }
   if (url.pathname === '/events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'Connection': 'keep-alive' });
     res.write('retry: 2000\n\n');
@@ -478,7 +524,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   if (url.pathname === '/chat' && req.method === 'POST') {
-    if (KEY && req.headers['x-realtime-key'] !== KEY) {
+    if (!keyOk(req.headers['x-realtime-key'])) {
       res.writeHead(401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       return res.end('{"error":"bridge password required"}');
     }
@@ -487,7 +533,7 @@ const server = http.createServer(async (req, res) => {
 
   // Key check for the page's unlock flow — reveals nothing but ok/not-ok.
   if (url.pathname === '/auth' && req.method === 'GET') {
-    const ok = !KEY || req.headers['x-realtime-key'] === KEY;
+    const ok = keyOk(req.headers['x-realtime-key']);
     res.writeHead(ok ? 200 : 401, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     return res.end(JSON.stringify({ ok }));
   }
@@ -497,7 +543,7 @@ const server = http.createServer(async (req, res) => {
     const out = {};
     let lp = null;
     try {
-      const pr = await (await fetch(STRATA + '/props')).json();
+      const pr = await (await fetch(`${STRATA}/props`, { signal: AbortSignal.timeout(4000) })).json();
       lp = pr;
       out.alias = pr.model_alias || null;
       out.n_ctx = pr.default_generation_settings?.n_ctx ?? null;
@@ -563,8 +609,9 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       return res.end(json);
     } catch (e) {
+      console.error('[bridge] recording build fail:', e?.message);
       res.writeHead(500, {'Content-Type':'application/json'});
-      return res.end(`{"error":"build failed","detail":${JSON.stringify(String(e))}}`);
+      return res.end('{"error":"build failed"}');
     }
   }
 
@@ -612,8 +659,9 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       return res.end(JSON.stringify(rec));
     } catch (e) {
+      console.error('[bridge] agent-live fail:', e?.message);
       res.writeHead(502, {'Content-Type':'application/json'});
-      return res.end(`{"error":"telemetry","detail":${JSON.stringify(String(e))}}`);
+      return res.end('{"error":"telemetry unavailable"}');
     }
   }
 
@@ -645,8 +693,8 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     return res.end(JSON.stringify({ rows, engine: engineMode }));
   }
-  if (url.pathname === '/health') { res.writeHead(200, {'Content-Type':'application/json'}); return res.end(JSON.stringify({ ok: true, engine: engineMode, upstream: STRATA })); }
-  serveStatic(req, res);
+  if (url.pathname === '/health') { res.writeHead(200, {'Content-Type':'application/json'}); return res.end(JSON.stringify({ ok: true, engine: engineMode })); }
+  serveStatic(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} });
 });
 
 server.listen(PORT, BIND_HOST, () => console.log(`realtime bridge on http://${BIND_HOST}:${PORT} (strata ${STRATA})`));
