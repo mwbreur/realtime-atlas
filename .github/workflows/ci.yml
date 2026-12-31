@@ -47,7 +47,7 @@ jobs:
                  -H 'content-type: application/json' -d '{}')
           [ "$code" = "401" ] || { echo "FAIL chat gate -> $code"; exit 1; }
           code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8790/auth \
-                 -H 'x-realtime-key: ***')
+                 -H 'x-realtime-key: *** test')
           [ "$code" = "200" ] || { echo "FAIL auth -> $code"; exit 1; }
           kill "$(cat bridge.pid)"
           echo "smoke OK"
