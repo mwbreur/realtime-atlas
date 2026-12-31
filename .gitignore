@@ -1,0 +1,16 @@
+# secrets & local state — never commit
+bridge.env
+*.key
+tests/key*.json
+
+# runtime logs
+*.log
+bridge.log.prev
+
+# node
+node_modules/
+npm-debug.log*
+
+# editor/OS noise
+.DS_Store
+*.swp

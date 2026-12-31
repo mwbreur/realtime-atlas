@@ -1,0 +1,333 @@
+diff --git a/include/limbo/serve.hpp b/include/limbo/serve.hpp
+index 135fa89..5532c6a 100644
+--- a/include/limbo/serve.hpp
++++ b/include/limbo/serve.hpp
+@@ -41,10 +41,12 @@
+ // both ways: the sidekick reads the main's prefix, and the main adopts what the sidekick has read ahead.
+ 
+ #include <atomic>
++#include <chrono>
+ #include <cstdint>
+ #include <deque>
+ #include <functional>
+ #include <memory>
++#include <mutex>
+ #include <string>
+ #include <string_view>
+ #include <utility>
+@@ -403,6 +405,25 @@ struct Stats {
+     std::atomic<uint64_t> preempted{0};                 // primes that stopped reading for a waiting request (503, Retry-After)
+ };
+ 
++// One moment in a request's life, recorded by the Service for /v1/telemetry — the same lifecycle shape strata's
++// control plane exports (queued → admitted → first_token → finished), so clients need not know which engine serves them.
++struct TelemEvent {
++    uint64_t seq = 0;            // engine-wide, one more than the previous event
++    long rid = 0;                // the request's number in the log (stats_.requests when it arrived)
++    std::string pid;             // the request's public id (chatcmpl-…/msg_…), what clients see in chunks
++    double t = 0;                // seconds since boot at the moment itself
++    std::string event;           // queued | admitted | first_token | finished | failed | aborted
++    int slot = -1;               // the slot serving it (-1 before admission)
++    int prompt_tokens = 0;       // tokens read at finish (0 elsewhere)
++    int cached_tokens = 0;       // prefix reused at finish (0 elsewhere)
++    int gen_tokens = 0;          // tokens generated at finish (0 elsewhere)
++    double duration_s = 0;       // arrival to finish at `finished` (0 elsewhere)
++    double first_token_s = 0;    // arrival to first token at `first_token` (0 elsewhere)
++    double prompt_ms = 0;         // prefill milliseconds at `finished`
++    double decode_ms = 0;         // decode milliseconds at `finished`
++    std::string finish;          // stop | tool_calls | length | aborted | error at `finished`
++};
++
+ struct ChatRequest {
+     jinja::Value messages;
+     jinja::Value tools;       // the list as sent (undefined when none)
+@@ -595,6 +616,16 @@ private:
+     Stats stats_;
+     uint64_t counter_ = 0;
+     batch::PrefixStoreBridge* prefix_bridge_ = nullptr;
++    // Telemetry: moments of the last requests' lives, newest last. The bridge and monitor clients poll
++    // /v1/telemetry; the recorder runs on whichever thread admits or finishes a request, so it is guarded.
++    static constexpr size_t kTelemCap = 512;   // moments kept (a finished request needs up to 5)
++    std::deque<TelemEvent> telem_;
++    mutable std::mutex telem_mtx_;             // lockable from telemetry_json() (const)
++    uint64_t telem_seq_ = 0;                   // one more than the last recorded moment
++    double boot_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();  // when the Service was built
++    double boot_wall_ = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();  // wall epoch at build; exported times are wall clock
++    void telem_record(const TelemEvent& ev);   // push one moment (seq assigned here), keeping the cap
++    jinja::Value telemetry_json() const;       // the snapshot /v1/telemetry answers with
+ };
+ 
+ // ---- the server's main, shared by every entry point (CPU `limbo_serve`, GPU `limbo_serve_gpu`) ----
+diff --git a/src/serve.cpp b/src/serve.cpp
+index 2b6db04..540b68e 100644
+--- a/src/serve.cpp
++++ b/src/serve.cpp
+@@ -827,6 +827,10 @@ struct Job {
+     long rid = 0;
+     double t_start = 0;
+     int max_new = 0;
++    bool telem_queued = false;       // its `queued` moment was recorded when it entered queue_
++    std::string pub_id;              // the id clients see in chunks (chatcmpl-…/msg_), assigned at prepare
++    double telem_first_s = 0;        // arrival-to-first-token seconds, for the finished row
++    int live_gen = 0;                // tokens generated so far, mirrored for /v1/telemetry's live slots
+     size_t opening = 0;  // the first message boundary after position 0
+     // set by admit()
+     int slot = -1;
+@@ -1490,6 +1494,111 @@ void Service::handle_slots(const http::Request&, http::Conn& conn) {
+     conn.respond(200, "application/json", jinja::json_compact(arr));
+ }
+ 
++// ---- /v1/telemetry: the lifecycle contract strata's control plane exports -------------------------------
++// One moment per call, guarded (the recorder runs on whatever thread admits or finishes a request).
++void Service::telem_record(const TelemEvent& ev) {
++    std::lock_guard<std::mutex> g(telem_mtx_);
++    TelemEvent e = ev;
++    e.seq = ++telem_seq_;
++    e.t = boot_s_ > 0 ? now_s() - boot_s_ : e.t;
++    if (e.t <= 0) e.t = now_s();
++    telem_.push_back(std::move(e));
++    while (telem_.size() > kTelemCap) telem_.pop_front();
++}
++
++// The snapshot shape: sampled_at/model/work/rates/recent/totals/activity/source — the fields the realtime bridge
++// reads. Request ids are "req-<rid>" so they match what the events carry and nothing else collides with them.
++jinja::Value Service::telemetry_json() const {
++    using jinja::Value;
++    std::lock_guard<std::mutex> g(telem_mtx_);
++
++    // recent rows: newest finished first, up to 50 (the bridge shows 8)
++    Value recent = Value::array();
++    {
++        std::vector<const TelemEvent*> fins;
++        for (const TelemEvent& e : telem_) if (e.event == "finished" || e.event == "aborted") fins.push_back(&e);
++        std::reverse(fins.begin(), fins.end());
++        for (size_t i = 0; i < fins.size() && i < 50; ++i) {
++            const TelemEvent* e = fins[i];
++            Value r = Value::object();
++            r.set("id", Value::string(!e->pid.empty() ? e->pid : ("req-" + std::to_string(e->rid))));
++            r.set("time", Value::number(boot_wall_ + e->t));   // wall-clock epoch, like strata
++            r.set("duration_s", Value::number(e->duration_s));
++            r.set("finish", Value::string(e->finish));
++            r.set("prompt_tokens", Value::integer(e->prompt_tokens));
++            r.set("output_tokens", Value::integer(e->gen_tokens));
++            r.set("reused", Value::integer(e->cached_tokens));
++            recent.push(r);
++        }
++    }
++
++    // activity events: the last 32 moments, newest last, with their monotonic seq (clients watermark on it)
++    Value events = Value::array();
++    {
++        size_t start = telem_.size() > 32 ? telem_.size() - 32 : 0;
++        for (size_t i = start; i < telem_.size(); ++i) {
++            const TelemEvent& e = telem_[i];
++            Value v = Value::object();
++            v.set("seq", Value::integer((long long)e.seq));
++            v.set("request_id", Value::string(!e.pid.empty() ? e.pid : ("req-" + std::to_string(e.rid))));
++            v.set("event", Value::string(e.event));
++            if (!e.finish.empty()) v.set("outcome", Value::string(e.finish));
++            events.push(v);
++        }
++    }
++
++    // live slots: the running jobs and what each has read/generated so far
++    Value slots = Value::array();
++    int active = 0;
++    for (const std::unique_ptr<Job>& j : jobs_) {
++        Value s = Value::object();
++        s.set("slot", Value::integer(j->slot));
++        s.set("request_id", Value::string(!j->pub_id.empty() ? j->pub_id : ("req-" + std::to_string(j->rid))));
++        s.set("state", Value::string(j->decoding ? "generating" : "reading"));
++        s.set("generated", Value::integer(j->live_gen));   // mirrored from the decode loop each token
++        slots.push(s);
++        ++active;
++    }
++
++    Value work = Value::object();
++    work.set("active", Value::integer(active));
++    work.set("queued", Value::integer((long long)queue_.size()));
++    work.set("slots_effective", Value::integer((long long)slots_.size()));
++    work.set("slots", slots);
++
++    Value rates = Value::object();
++    rates.set("output_tokens_server_counter", Value::integer((long long)stats_.predicted_tokens.load()));
++
++    Value totals = Value::object();
++    totals.set("since", Value::number(boot_s_));
++    totals.set("since_wall", Value::number(boot_wall_));
++    totals.set("requests", Value::integer((long long)stats_.requests.load()));
++    totals.set("prompt_tokens", Value::integer((long long)stats_.prompt_tokens.load()));
++    totals.set("output_tokens", Value::integer((long long)stats_.predicted_tokens.load()));
++
++    Value model = Value::object();
++    model.set("id", Value::string(cfg_.model_id));
++    model.set("loaded", Value::boolean(true));
++    model.set("context", Value::integer(be_.n_ctx()));
++    if (vision_ready_) model.set("vision", Value::boolean(true));
++
++    Value snap = Value::object();
++    snap.set("schema_version", Value::integer(1));
++    snap.set("source", Value::string("server-v1"));
++    snap.set("engine", Value::string("limbo"));
++    snap.set("sampled_at", Value::number(std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count()));
++    snap.set("model", model);
++    snap.set("work", work);
++    snap.set("rates", rates);
++    snap.set("totals", totals);
++    snap.set("recent", recent);
++    Value activity = Value::object();
++    activity.set("last_seq", Value::integer((long long)telem_seq_));
++    activity.set("events", events);
++    snap.set("activity", activity);
++    return snap;
++}
++
+ // POST /slots/{id}?action=erase: the slot's tape, checkpoints and pages go.
+ void Service::erase_slot(int id, http::Conn& conn) {
+     Slot& s = slots_[size_t(id)];
+@@ -2068,6 +2177,10 @@ void Service::handle(const http::Request& rq, http::Conn& conn) {
+         if (rq.method != "GET") return reply_error(conn, 405, "use GET");
+         return handle_slots(rq, conn);
+     }
++    if (p == "/v1/telemetry") {  // the lifecycle shape strata's control plane exports; Limbo answers it too
++        if (rq.method != "GET" && rq.method != "HEAD") return reply_error(conn, 405, "use GET");
++        return ok_json(telemetry_json());
++    }
+     if (p.rfind("/slots/", 0) == 0) {
+         if (rq.method != "POST") return reply_error(conn, 405, "use POST");
+         char* end = nullptr;
+@@ -2111,6 +2224,7 @@ std::unique_ptr<Job> Service::prepare(const http::Request& rq, http::Conn& conn)
+     auto j = std::make_unique<Job>();
+     j->t_start = now_s();
+     j->rid = long(stats_.requests.load());
++    j->pub_id = new_id(anth ? "msg_" : "chatcmpl-");   // the id clients see in chunks — every telemetry moment speaks it
+     j->rq = rq;
+     j->conn = &conn;
+     const RidScope rid_scope(rid_, j->rid);
+@@ -2545,6 +2659,14 @@ void Service::tick() {
+         std::unique_ptr<Job> j = std::move(queue_[i]);
+         queue_.erase(queue_.begin() + long(i));
+         if (a == Admit::Started) {
++            j->telem_queued = true;
++            TelemEvent adv;
++            adv.rid = j->rid;
++            adv.pid = j->pub_id;
++            adv.t = now_s() - boot_s_;
++            adv.event = "admitted";
++            adv.slot = j->slot;
++            telem_record(adv);
+             j->task = run(*j);
+             jobs_.push_back(std::move(j));
+         }
+@@ -2619,6 +2741,13 @@ void Service::serve(http::Server& server, const std::atomic<bool>& stop) {
+                 if (!chat) handle(rq, *in.conn);
+                 else if (std::unique_ptr<Job> j = prepare(rq, *in.conn)) {
+                     j->own = std::move(in.conn);
++                    j->telem_queued = true;
++                    TelemEvent qev;
++                    qev.rid = j->rid;
++                    qev.pid = j->pub_id;
++                    qev.t = now_s() - boot_s_;
++                    qev.event = "queued";
++                    telem_record(qev);
+                     queue_.push_back(std::move(j));
+                 }
+             } catch (const std::exception& e) {
+@@ -2653,10 +2782,20 @@ Task Service::run(Job& j) {
+         return std::any_of(jobs_.begin(), jobs_.end(), [&](const std::unique_ptr<Job>& o) { return o.get() != &j && o->decoding && !o->task.done(); });
+     };
+ 
+-    const std::string id = new_id(cr.anthropic ? "msg_" : "chatcmpl-");
++    const std::string id = j.pub_id.empty() ? new_id(cr.anthropic ? "msg_" : "chatcmpl-") : j.pub_id;
+     const int64_t created = int64_t(std::time(nullptr));
+     const std::string model = cfg_.model_id;
+     const bool stream = cr.stream;
++    if (!j.telem_queued) {  // running standalone (handle()) or raced past the queue: record now
++        j.telem_queued = true;
++        TelemEvent ev;
++        ev.rid = j.rid;
++        ev.pid = j.pub_id;
++        ev.t = now_s() - boot_s_;
++        ev.event = "queued";
++        ev.slot = j.slot;
++        telem_record(ev);
++    }
+     const bool anth = cr.anthropic;  // the /v1/messages shape: Anthropic events and message out, OpenAI deltas otherwise
+ 
+     auto base_chunk = [&](const char* object) {
+@@ -3065,8 +3204,19 @@ Task Service::run(Job& j) {
+         std::deque<int32_t> known;
+         std::vector<int32_t> window(64);
+         j.decoding = true;
++        {  // the first sampled token: strata's `first_token` moment
++            TelemEvent ft;
++            ft.rid = j.rid;
++            ft.pid = j.pub_id;
++            ft.t = now_s() - boot_s_;
++            ft.event = "first_token";
++            ft.slot = j.slot;
++            ft.first_token_s = now_s() - t_start;
++            telem_record(ft);
++        }
+         while (!aborted) {
+             ++n_gen;
++            j.live_gen = n_gen;   // live token count for /v1/telemetry's slot row
+             if (is_eog(t)) {
+                 finish = "stop";
+                 break;
+@@ -3163,6 +3313,15 @@ Task Service::run(Job& j) {
+         release_ckpts(ses, -1);
+         stats_.tape_tokens = 0;
+         ++stats_.aborted;
++        TelemEvent fe;
++        fe.rid = j.rid;
++        fe.pid = j.pub_id;
++        fe.t = now_s() - boot_s_;
++        fe.event = "failed";
++        fe.slot = j.slot;
++        fe.duration_s = now_s() - t_start;
++        fe.finish = "error";
++        telem_record(fe);
+         if (vl_ >= 1) vline("error", vlog::fmt("backend failure: %s; slot %d reset", e.what(), j.slot), vlog::Tone::Bad);
+         else if (cfg_.log) std::fprintf(stderr, "serve: backend failure: %s\n", e.what());
+         if (!conn.headers_sent())
+@@ -3183,6 +3342,18 @@ Task Service::run(Job& j) {
+     if (aborted) {
+         if (be_.pool().positions > 0 && tape.size() < pr.tokens.size()) cut_(int(tape.size()));  // release pages reserved for unread prompt tail
+         ++stats_.aborted;
++        TelemEvent ab;
++        ab.rid = j.rid;
++        ab.pid = j.pub_id;
++        ab.t = now_s() - boot_s_;
++        ab.event = "aborted";
++        ab.slot = j.slot;
++        ab.prompt_tokens = n_prompt;
++        ab.cached_tokens = cached;
++        ab.gen_tokens = n_gen;
++        ab.duration_s = now_s() - t_start;
++        ab.finish = "aborted";
++        telem_record(ab);
+         if (vl_ >= 1)
+             vline("warn", vlog::fmt("client left: prompt %s cached %s gen %s after %s  (slot %d keeps %s tokens)", vlog::thou(n_prompt).c_str(), vlog::thou(cached).c_str(),
+                                     vlog::thou(n_gen).c_str(), vlog::ms((now_s() - t_start) * 1000).c_str(), j.slot, vlog::thou(long(tape.size())).c_str()),
+@@ -3194,6 +3365,20 @@ Task Service::run(Job& j) {
+     ++stats_.completed;
+     vlog::note(stats_.completed.load(std::memory_order_relaxed));
+     if (finish == "stop" && !msg.calls.empty()) finish = "tool_calls";
++    {  // strata's `finished` moment, with the counts its clients read from `recent`
++        TelemEvent fin;
++        fin.rid = j.rid;
++        fin.pid = j.pub_id;
++        fin.t = now_s() - boot_s_;
++        fin.event = "finished";
++        fin.slot = j.slot;
++        fin.prompt_tokens = n_prompt;
++        fin.cached_tokens = cached;
++        fin.gen_tokens = n_gen;
++        fin.duration_s = now_s() - t_start;
++        fin.finish = finish;
++        telem_record(fin);
++    }
+     if (msg.has_reasoning)
+         remember_thinking(cr.messages,
+                           thinking_key(msg.content.empty() && !msg.calls.empty() ? Value::null() : Value::string(msg.content), tool_calls_json),

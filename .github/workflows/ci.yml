@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Syntax check all JS
+        run: |
+          node --check bridge.mjs
+          node --check lib/recording.mjs
+
+      - name: Static asset sanity
+        run: |
+          test -s index.html
+          test -s atlas/index.html
+          grep -q 'atlas/index.html' index.html   # iframe path matches bundle layout
+
+      - name: Boot bridge without upstream, probe endpoints
+        env:
+          STRATA_URL: http://127.0.0.1:9   # deliberately dead: exercises adapter fallback
+          BRIDGE_PORT: '8790'
+          BRIDGE_BIND: 127.0.0.1
+          REALTIME_KEY: *** test
+        run: |
+          node bridge.mjs & echo $! > bridge.pid
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:8790/health >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8790/health)
+          [ "$code" = "200" ] || { echo "FAIL /health -> $code"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8790/)
+          [ "$code" = "200" ] || { echo "FAIL / -> $code"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8790/atlas/index.html)
+          [ "$code" = "200" ] || { echo "FAIL atlas -> $code"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8790/chat \
+                 -H 'content-type: application/json' -d '{}')
+          [ "$code" = "401" ] || { echo "FAIL chat gate -> $code"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8790/auth \
+                 -H 'x-realtime-key: ***')
+          [ "$code" = "200" ] || { echo "FAIL auth -> $code"; exit 1; }
+          kill "$(cat bridge.pid)"
+          echo "smoke OK"
