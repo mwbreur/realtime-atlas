@@ -51,3 +51,11 @@ jobs:
           [ "$code" = "200" ] || { echo "FAIL auth -> $code"; exit 1; }
           kill "$(cat bridge.pid)"
           echo "smoke OK"
+
+      - name: Reject exposed bind without a key
+        run: |
+          if env -u REALTIME_KEY BRIDGE_BIND=0.0.0.0 BRIDGE_PORT=8792 node bridge.mjs > bind-reject.log 2>&1; then
+            echo "FAIL: bridge accepted a non-loopback bind without REALTIME_KEY"
+            exit 1
+          fi
+          grep -q 'refusing non-loopback bind without REALTIME_KEY' bind-reject.log
