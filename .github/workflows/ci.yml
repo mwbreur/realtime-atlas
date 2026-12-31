@@ -18,6 +18,10 @@ jobs:
         run: |
           node --check bridge.mjs
           node --check lib/recording.mjs
+          node --check tests/correlation.mjs
+
+      - name: Concurrent request correlation regression
+        run: node tests/correlation.mjs
 
       - name: Static asset sanity
         run: |
