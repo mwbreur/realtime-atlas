@@ -54,7 +54,7 @@ testing, never on an exposed bind.
 | `BRIDGE_PORT`   | `4190`                             | Port the bridge listens on                    |
 | `BRIDGE_BIND`   | `0.0.0.0`                          | Bind address (`127.0.0.1` = local only)       |
 | `REALTIME_KEY`  | *(empty)*                          | Password gating chat/generation endpoints     |
-| `STRATA_LAUNCH` | strata launch-json path            | Strata-only extra model detail; ignored safely on other engines |
+| `STRATA_LAUNCH` | *(unset)*                          | Optional Strata launch manifest for extra model detail; ignored on other engines |
 
 No auto-discovery anywhere: one URL decides everything, and the header chip tells you what
 was detected from whatever actually answered.
