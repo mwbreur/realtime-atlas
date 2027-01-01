@@ -72,7 +72,7 @@ REALTIME_KEY="<long random string>" BRIDGE_BIND=0.0.0.0 \
 | `STRATA_URL`    | `http://127.0.0.1:8080`            | Your engine's base URL                        |
 | `BRIDGE_PORT`   | `4190`                             | Port the bridge listens on                    |
 | `BRIDGE_BIND`   | `127.0.0.1` *(changed in 1.1.0)*   | Bind address; non-loopback without a key refuses to start (#2) |
-| `REALTIME_KEY`  | *(empty)*                          | Password gating private REST routes + private SSE event types (#1) |
+| `REALTIME_KEY`  | *(empty)*                          | Password gating private REST routes + private SSE event types (#1); since 1.1.1 an anonymous pre-unlock poll can never re-lock an already-unlocked session |
 | `UPSTREAM_API_KEY` | *(empty)*                       | Optional `Authorization: Bearer` passthrough to your engine (#22); never logged or echoed (alias `STRATA_API_KEY`) |
 | `ALLOWED_ORIGINS` | *(unset)*                         | Comma-separated origin allowlist; violations get 403 before auth (#16) |
 | `ATLAS_INSECURE_EXPOSE` | *(unset)*                  | Escape hatch allowing a non-loopback bind without a key (#2) |
