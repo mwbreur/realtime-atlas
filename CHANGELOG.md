@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here. Format follows Keep a Changelog.
 
+## [1.1.1] - 2027-01-01
+
+Gate-state correctness fixes found by the e2e verification suite.
+
+### Fixed
+- **Re-lock race**: anonymous pre-unlock polls (`feed`, `buffer`) legitimately receive
+  HTTP 401; previously ANY 401 cleared the stored key and re-locked the page — a slow
+  anonymous 401 arriving after unlock could wipe a fresh session. Now only a 401 on a
+  request that actually carried a key triggers `onLocked()`, and a gate-generation
+  counter ignores stale responses whose lock state changed while in flight.
+- **Model rail stayed stale after unlock**: `/model` was fetched once at page load
+  (anonymous → 401 → "locked"), so the exact-model rail and its gguf-path tooltip never
+  filled in after unlocking without a reload. The fetch is now a named
+  `refreshModelRail()` re-invoked from every successful unlock/key-restore path.
+
 ## [1.1.0] - 2026-12-31
 
 Privacy hardening, honest telemetry, reproducible CI and release packaging. Every item was

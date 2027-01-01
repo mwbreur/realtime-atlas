@@ -261,14 +261,23 @@ function connect() {
 // ---- authenticated fetch helper (privacy contract) ----
 // When the bridge has REALTIME_KEY, GET /buffer, DELETE /buffer, GET /recording,
 // GET /feed and GET /model require x-realtime-key. This helper attaches the stored
-// key; ANY 401 clears the stored key, returns the page to the unlock state
-// ('locked — re-enter key') and never retries automatically.
+// key; a 401 on a request that CARRIED a key clears it and returns the page to the
+// unlock state ('locked — re-enter key'), never retrying automatically. Anonymous
+// pre-unlock polls legitimately get 401 — those must NOT re-lock, and a stale 401
+// whose gate state changed while in flight (e.g. unlock landed meanwhile) is ignored.
+let gateGen = 0; // bumped on every lock/unlock transition; see setGate()/onLocked()
 function authFetch(url, opts) {
   const o = opts || {};
   const h = new Headers(o.headers || {});
   const k = sessionStorage.getItem('rt-key');
-  if (k && !h.has('x-realtime-key')) h.set('x-realtime-key', k);
-  return fetch(url, Object.assign({}, o, { headers: h })).then(rr => { if (rr.status === 401) onLocked(); return rr; });
+  let sentKey = null;
+  if (k && !h.has('x-realtime-key')) { h.set('x-realtime-key', k); sentKey = k; }
+  else if (h.has('x-realtime-key')) sentKey = 'explicit';
+  const gen = gateGen;
+  return fetch(url, Object.assign({}, o, { headers: h })).then(rr => {
+    if (rr.status === 401 && sentKey && gen === gateGen) onLocked();
+    return rr;
+  });
 }
 function onLocked() {
   const already = !gateOpen;
@@ -699,6 +708,7 @@ setInterval(pollBuffer, 4000); pollBuffer();
 // ---- submit ----
 // ---- password gate: prompt stays locked until the bridge key checks out ----
 function setGate(unlocked) {
+  gateGen++;
   gateOpen = !!unlocked;
   if (unlocked) lockedFlag = false;
   $('prompt').disabled = !unlocked;
@@ -713,7 +723,7 @@ async function unlock(k) {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const rr = await fetch('auth', { headers: { 'x-realtime-key': k }, signal: AbortSignal.timeout(8000) });
-      if (rr.ok) { sessionStorage.setItem('rt-key', k); setGate(true); syncStreamKey(); logline('🔓 bridge unlocked — prompt window open'); $('unlock').disabled = false; return; }
+      if (rr.ok) { sessionStorage.setItem('rt-key', k); setGate(true); syncStreamKey(); refreshModelRail(); logline('🔓 bridge unlocked — prompt window open'); $('unlock').disabled = false; return; }
       if (rr.status === 401) { sessionStorage.removeItem('rt-key'); setGate(false); $('pw').value = ''; logline('✗ wrong bridge password — still locked'); $('unlock').disabled = false; return; }
     } catch {} // transient (portal can be slow on first hit): retry below
     await new Promise(r => setTimeout(r, 700));
@@ -726,7 +736,7 @@ $('pw').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDef
 (async () => { // restore a key already accepted this tab, without asking again
   const k = sessionStorage.getItem('rt-key');
   if (!k) return;
-  try { const rr = await fetch('auth', { headers: { 'x-realtime-key': k } }); if (rr.ok) { $('pw').value = k; setGate(true); syncStreamKey(); } else sessionStorage.removeItem('rt-key'); } catch {}
+  try { const rr = await fetch('auth', { headers: { 'x-realtime-key': k } }); if (rr.ok) { $('pw').value = k; setGate(true); syncStreamKey(); refreshModelRail(); } else sessionStorage.removeItem('rt-key'); } catch {}
 })();
 
 $('form').addEventListener('submit', async e => {
@@ -753,10 +763,13 @@ $('form').addEventListener('submit', async e => {
   $('go').disabled = false;
 });
 
+// refreshModelRail: re-run after any unlock/key-restore. Pre-unlock this fetch is
+// anonymous -> 401 -> 'locked'; without the re-trigger the rail (and its gguf-path
+// tooltip) would stay stale until a page reload.
 // Exact loaded model + quant, straight from the LIVE engine's /props (bridge merges
 // the launch config only for fields the engine does not state itself).
 // Authenticated per the privacy contract; the live alias also feeds the atlas banner.
-(async () => {
+async function refreshModelRail() {
   try {
     const mr = await authFetch('model');
     if (mr.status === 401) { $('banner-model').textContent = 'locked'; return; }
@@ -772,7 +785,8 @@ $('form').addEventListener('submit', async e => {
     el.innerHTML = '<b>Loaded model:</b> ' + esc(parts.join(' · ')) + (m.arch ? '<br><span style="color:#64748b">' + esc(m.arch) + '</span>' : '');
     $('banner-model').textContent = String(m.alias || m.model_name || 'unknown'); // textContent: safe
   } catch {}
-})();
+}
+refreshModelRail();
 
 setChip('architecture tensors', 'synthetic', 'syn'); // always true: tensors are never exported
 connect();
