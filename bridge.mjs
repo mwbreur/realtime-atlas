@@ -1070,7 +1070,10 @@ const server = http.createServer(async (req, res) => {
         const meta = inflight.get(id);
         // Honest attribution (issue #17): correlated -> 'atlas', otherwise 'external'.
         const src = meta ? 'atlas' : 'external';
-        return { id, time: r2.time, duration_s: r2.duration_s, finish: r2.finish, prompt_tokens: r2.prompt_tokens, reused: r2.reused, output_tokens: r2.output_tokens, prompt_ms: r2.prompt_ms, decode_ms: r2.decode_ms, src, preview: meta?.preview };
+        // Preview survives completion via the bridge's own proxied-request log
+        // (in-flight correlation alone would drop it the moment a turn seals).
+        const preview = meta?.preview ?? localRecent.find(r3 => r3.id === id)?.preview;
+        return { id, time: r2.time, duration_s: r2.duration_s, finish: r2.finish, prompt_tokens: r2.prompt_tokens, reused: r2.reused, output_tokens: r2.output_tokens, prompt_ms: r2.prompt_ms, decode_ms: r2.decode_ms, src: meta || preview ? 'atlas' : src, preview };
       });
           res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
           return res.end(JSON.stringify({ rows, engine: engineMode }));
