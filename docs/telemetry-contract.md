@@ -1,6 +1,6 @@
 # Telemetry Contract — realtime-atlas v1
 
-Contract version: **v1** (bridge `1.1.0`). This document is the normative description of
+Contract version: **v1** (bridge `1.1.1`). This document is the normative description of
 everything the bridge (`bridge.mjs`) emits and accepts, verified field-by-field against
 the shipped code. Consumers: `index.html` (the page), third-party dashboards, and the
 test suites (`tests/smoke.sh`, `tests/e2e.sh` via `tests/mock-engine.mjs`).
