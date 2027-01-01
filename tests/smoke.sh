@@ -313,7 +313,7 @@ contains "--help documents --demo" "--demo" "$(cat "$TMP/help.log" 2>/dev/null)"
 
 # Trailing-slash STRATA_URL boots (paths must not become //v1/...; e2e proves
 # it against the mock engine, here the dead upstream just has to start).
-env REALTIME_KEY="$KEY" BRIDGE_PORT="$P_FAIL" BRIDGE_BIND="$BIND" STRATA_URL="http://127.0.0.1:9/" \\
+env REALTIME_KEY="$KEY" BRIDGE_PORT="$P_FAIL" BRIDGE_BIND="$BIND" STRATA_URL="http://127.0.0.1:9/" \
   node bridge.mjs >"$TMP/slash.log" 2>&1 &
 _slash_pid=$!; pids="$pids $_slash_pid"
 if wait_up "http://127.0.0.1:$P_FAIL"; then echo "ok   trailing-slash STRATA_URL boots"; else echo "FAIL trailing-slash STRATA_URL did not boot"; fail=1; fi
@@ -321,7 +321,7 @@ contains "boot log shows effective upstream origin" "upstream http://127.0.0.1:9
 kill "$_slash_pid" 2>/dev/null; wait "$_slash_pid" 2>/dev/null
 
 # ---- demo mode (issue #35): synthetic engine, labelled, privacy unchanged ----
-env REALTIME_KEY="$KEY" BRIDGE_PORT="$P_DEMO" BRIDGE_BIND="$BIND" DEMO=1 \\
+env REALTIME_KEY="$KEY" BRIDGE_PORT="$P_DEMO" BRIDGE_BIND="$BIND" DEMO=1 \
   node bridge.mjs >"$TMP/demo.log" 2>&1 &
 _demo_pid=$!; pids="$pids $_demo_pid"
 DEMO_BASE="http://127.0.0.1:$P_DEMO"
@@ -335,7 +335,7 @@ if ! wait_up "$DEMO_BASE"; then echo "FAIL demo bridge never came up (see $TMP/d
   demo_page=$(curl -s --max-time 5 "$DEMO_BASE/")
   contains "demo page carries the DEMO banner element" 'id="demo-banner"' "$demo_page"
   contains "demo banner text says synthetic" "DEMO — synthetic data" "$demo_page"
-  check "demo POST /chat still gated without key" 401 \\
+  check "demo POST /chat still gated without key" 401 \
     "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST "$DEMO_BASE/chat" -H 'content-type: application/json' -d '{"messages":[{"role":"user","content":"hi"}]}')"
   # Let the first periodic synthetic generation run, then prove: anonymous SSE
   # sees the public demo-labelled sys frame but no private tok frames.
