@@ -46,7 +46,8 @@ _v="$(tr -d '[:space:]' < VERSION)"
 for _f in CHANGELOG.md bridge.mjs tests/smoke.sh tests/e2e.sh; do
   if grep -q "$_v" "$_f"; then echo "ok   version $_v present in $_f"; else echo "FAIL version drift: $_v missing from $_f"; fail=1; fi
 done
-grep -q "^## \[$_v\]" CHANGELOG.md || { echo "FAIL CHANGELOG top entry is not $_v"; fail=1; }
+_top="$(grep -m1 '^## \[' CHANGELOG.md)"
+case "$_top" in "## [$_v]"*) echo "ok   CHANGELOG top entry is $_v" ;; *) echo "FAIL CHANGELOG top entry '$_top' is not $_v"; fail=1 ;; esac
 
 pids=""
 cleanup() { for p in $pids; do kill "$p" 2>/dev/null; done; }
