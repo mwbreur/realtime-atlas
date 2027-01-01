@@ -279,4 +279,12 @@ esac
 contains "/status capabilities reflect real probes (props unprobed=false)" '"props":false' "$status"
 contains "/sys capabilities mirror probe reality" '"telemetry":false' "$sse_adapter"
 
+# ---- port-in-use must fail fast and actionably (not a zombie process) --------
+timeout 15 env REALTIME_KEY="$KEY" STRATA_URL="$UPSTREAM" BRIDGE_PORT="$PORT" BRIDGE_BIND="$BIND" \
+  node bridge.mjs >"$TMP/port-in-use.log" 2>&1
+rc=$?
+check "second bridge on same port exits nonzero" 1 "$rc"
+contains "port-in-use message is actionable" "already in use" "$(cat "$TMP/port-in-use.log" 2>/dev/null)"
+check "main bridge still healthy after port clash" 200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/health")"
+
 if [ "$fail" = "0" ]; then echo "smoke OK"; else exit 1; fi

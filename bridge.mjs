@@ -1035,4 +1035,18 @@ function shutdown(sig) {
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
+// Listen failures (port in use, bad bind address) must be fatal and
+// actionable: without this handler the process-level uncaughtException guard
+// would log the error and leave a zombie bridge that looks alive but serves
+// nothing — the worst possible first-run experience.
+server.on('error', e => {
+  if (e?.code === 'EADDRINUSE') {
+    console.error(`[bridge] Port ${PORT} on ${BIND_HOST} is already in use — another bridge (or service) is listening there.`);
+    console.error('[bridge] Fix: stop the other process, or start with a different BRIDGE_PORT, e.g. BRIDGE_PORT=4191 node bridge.mjs');
+  } else {
+    console.error(`[bridge] Could not listen on ${BIND_HOST}:${PORT}: ${e?.code || e?.message || e}`);
+    console.error('[bridge] Fix: check BRIDGE_BIND is an address this machine owns and BRIDGE_PORT is free.');
+  }
+  process.exit(1);
+});
 server.listen(PORT, BIND_HOST, () => console.log(`realtime bridge on http://${BIND_HOST}:${PORT} (strata ${STRATA})`));
