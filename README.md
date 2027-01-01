@@ -228,6 +228,10 @@ rule, honesty policy, and how to run the suites). Found a security issue?
 Please report it privately per [SECURITY.md](SECURITY.md), not as a public
 issue.
 
+## Support
+
+Realtime Atlas is a hobby project and free to use. If you find it useful and would like to chip in toward the time and hosting behind it, you can do so via [PayPal](https://paypal.me/MichielBreur) — entirely optional, and appreciated.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
