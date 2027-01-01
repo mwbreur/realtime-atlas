@@ -38,6 +38,17 @@ node --check bridge.mjs || exit 1
 node --check lib/recording.mjs || exit 1
 echo "ok   syntax checks"
 
+# ---- version consistency: VERSION = CHANGELOG top = /health = test suites ----
+# Guards the 1.1.1 drift (CHANGELOG/README shipped 1.1.1 while VERSION, the
+# /health payload and both suites still said 1.1.0, so packaging would have
+# produced a 1.1.0 tarball for a 1.1.1 release).
+_v="$(tr -d '[:space:]' < VERSION)"
+for _f in CHANGELOG.md bridge.mjs tests/smoke.sh tests/e2e.sh; do
+  if grep -q "$_v" "$_f"; then echo "ok   version $_v present in $_f"; else echo "FAIL version drift: $_v missing from $_f"; fail=1; fi
+done
+_top="$(grep -m1 '^## \[' CHANGELOG.md)"
+case "$_top" in "## [$_v]"*) echo "ok   CHANGELOG top entry is $_v" ;; *) echo "FAIL CHANGELOG top entry '$_top' is not $_v"; fail=1 ;; esac
+
 pids=""
 cleanup() { for p in $pids; do kill "$p" 2>/dev/null; done; }
 trap cleanup EXIT
@@ -96,7 +107,7 @@ contains "SSE authenticated also gets event: sys" "event: sys" "$sse_auth"
 # ---- liveness vs readiness (issue #19) ----------------------------------------
 health=$(curl -s --max-time 5 "$BASE/health")
 contains "/health ok:true"            '"ok":true' "$health"
-contains "/health version 1.1.0"      '"version":"1.1.0"' "$health"
+contains "/health version 1.1.1"      '"version":"1.1.1"' "$health"
 contains "/health uptime_s present"   '"uptime_s":' "$health"
 not_contains "/health leaks no upstream URL" "http" "$health"
 status=$(curl -s --max-time 5 "$BASE/status")

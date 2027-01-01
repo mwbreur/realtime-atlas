@@ -79,7 +79,7 @@ done
 if [ "$bridge_up" != "1" ]; then echo "FAIL bridge never came up (see $TMP/bridge.log)"; exit 1; fi
 check "GET /health liveness"        200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/health")"
 health=$(curl -s --max-time 5 "$BASE/health")
-contains "/health reports version 1.1.0" '"version":"1.1.0"' "$health"
+contains "/health reports version 1.1.1" '"version":"1.1.1"' "$health"
 contains "/health leaks no upstream URL" "" "$(printf '%s' "$health" | grep -o 'http://[^"]*' || true)"
 not_contains "/health does not echo the mock URL" "$BASE_M" "$health"
 

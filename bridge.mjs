@@ -971,7 +971,7 @@ const server = http.createServer(async (req, res) => {
   // Issue #19: liveness vs readiness. /health says NOTHING about the upstream.
   if (url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    return res.end(JSON.stringify({ ok: true, uptime_s: +process.uptime().toFixed(1), engine: engineMode, version: '1.1.0' }));
+    return res.end(JSON.stringify({ ok: true, uptime_s: +process.uptime().toFixed(1), engine: engineMode, version: '1.1.1' }));
   }
   // Readiness: upstream reachability, adapter, last poll state, capability matrix.
   if (url.pathname === '/status') {
