@@ -34,6 +34,18 @@ node bridge.mjs
 
 With a local engine on `http://127.0.0.1:8080` that's it. Open `http://localhost:4190`.
 
+**No engine handy? Try the demo in 30 seconds** — a built-in synthetic engine
+makes the page come alive (tokens, feed, telemetry) with nothing else running:
+
+```bash
+node bridge.mjs --demo    # or: DEMO=1 node bridge.mjs
+```
+
+Demo data is labelled **DEMO — synthetic data** in a persistent banner, the
+engine chip, and the bridge log; it can never be confused with a real engine.
+The privacy contract is unchanged (loopback by default, `REALTIME_KEY` still
+gates private surfaces). Restart without `--demo` once your engine is up.
+
 Point it somewhere else:
 
 ```bash
@@ -74,7 +86,8 @@ REALTIME_KEY="<long random string>" BRIDGE_BIND=0.0.0.0 \
 
 | Variable        | Default                            | Meaning                                      |
 |-----------------|------------------------------------|----------------------------------------------|
-| `STRATA_URL`    | `http://127.0.0.1:8080`            | Your engine's base URL                        |
+| `STRATA_URL`    | `http://127.0.0.1:8080`            | Your engine's base URL (trailing slash is fine; invalid values fail fast with the fix) |
+| `DEMO` / `--demo` | *(unset)*                       | `DEMO=1` or `node bridge.mjs --demo`: built-in synthetic demo engine, labelled DEMO everywhere; `STRATA_URL` is ignored |
 | `BRIDGE_PORT`   | `4190`                             | Port the bridge listens on                    |
 | `BRIDGE_BIND`   | `127.0.0.1` *(changed in 1.1.0)*   | Bind address; non-loopback without a key refuses to start (#2) |
 | `REALTIME_KEY`  | *(empty)*                          | Password gating private REST routes + private SSE event types (#1); since 1.1.1 an anonymous pre-unlock poll can never re-lock an already-unlocked session |
@@ -146,6 +159,7 @@ index.html              realtime page (embeds the atlas viewer in a fullscreen i
 atlas/index.html        Qwen4 Neural Atlas viewer (~24 MB self-contained, includes
                         embedded sample tensors and recording schema support)
 lib/recording.mjs       qwen-atlas-v1 recording builder used for turn replay
+lib/demo-engine.mjs     synthetic demo/mock engine (powers --demo and the e2e suite)
 patches/                limbo-telemetry-export.patch (+ this README's description above)
 docs/                   telemetry-contract.md — normative v1 wire contract
 scripts/                package.sh — release tarball + sha256sums
@@ -200,6 +214,12 @@ live engine remain optional and live outside the repo.
   unlocked yet; enter the key in the page (it is sent as `x-realtime-key`).
 - **Port already in use** — another bridge is on `BRIDGE_PORT` (default
   4190); stop it or pick another port.
+- **Bridge exits immediately naming a variable** — startup validation caught
+  a misconfiguration (`BRIDGE_PORT` not a port, `STRATA_URL` not an
+  http(s) URL, Node older than 18, …). The message names the bad value and
+  the fix; nothing was started, so fix the variable and re-run.
+- **Everything says DEMO** — you started with `--demo` / `DEMO=1`. Restart
+  without it to talk to your real engine.
 
 ## Contributing & security
 

@@ -27,6 +27,7 @@ not_contains() { # desc needle haystack
 node --check bridge.mjs || exit 1
 node --check lib/recording.mjs || exit 1
 node --check tests/mock-engine.mjs || exit 1
+node --check lib/demo-engine.mjs || exit 1
 echo "ok   syntax checks (bridge, recording lib, mock engine)"
 
 # ---- runtime-chosen free ports (python3 ephemeral bind; retry on collision) ----
@@ -67,7 +68,7 @@ done
 if [ "$mock_up" != "1" ]; then echo "FAIL mock engine never came up (see $TMP/mock.log)"; exit 1; fi
 echo "ok   mock engine up on :$MPORT"
 
-REALTIME_KEY="$KEY" STRATA_URL="$BASE_M" BRIDGE_PORT="$BPORT" BRIDGE_BIND="127.0.0.1" \
+REALTIME_KEY="$KEY" STRATA_URL="$BASE_M/" BRIDGE_PORT="$BPORT" BRIDGE_BIND="127.0.0.1" \
   node bridge.mjs >"$TMP/bridge.log" 2>&1 &
 pid=$!; pids="$pids $pid"
 bridge_up=0

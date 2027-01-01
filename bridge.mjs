@@ -32,6 +32,7 @@ import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { buildRecording, trimStrataEntries } from './lib/recording.mjs';
+import { createDemoEngine } from './lib/demo-engine.mjs';
 
 const ROOT = fileURLToPath(new URL('.', import.meta.url));
 // Single source of truth for the release version (issue #30): the VERSION file
@@ -43,13 +44,107 @@ const VERSION = (() => {
     return /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(v) ? v : 'unknown';
   } catch { return 'unknown'; }
 })();
-const STRATA = process.env.STRATA_URL || 'http://127.0.0.1:8080';
+// ---- startup validation (issue #36): fail fast, name the variable, show the fix.
+// A first-run misconfiguration must never become a silent fallback or a cryptic
+// stack trace three subsystems later.
+function fatalConfig(lines) {
+  for (const line of lines) console.error(`[bridge] ${line}`);
+  process.exit(1);
+}
+const nodeMajor = Number(process.versions.node.split('.')[0]);
+if (!Number.isFinite(nodeMajor) || nodeMajor < 18) {
+  fatalConfig([
+    `Node.js 18 or newer is required (detected ${process.version}).`,
+    'Fix: install a current Node.js LTS from https://nodejs.org and re-run: node bridge.mjs',
+  ]);
+}
+const CLI_ARGS = process.argv.slice(2);
+if (CLI_ARGS.includes('--help') || CLI_ARGS.includes('-h')) {
+  console.log('Usage: node bridge.mjs [--demo]');
+  console.log('  --demo   Run with the built-in synthetic demo engine (no inference engine needed).');
+  console.log('           Equivalent to DEMO=1. All data is labelled DEMO in the UI and logs.');
+  console.log('Config is via environment variables; see the Configuration table in README.md.');
+  process.exit(0);
+}
+const unknownArgs = CLI_ARGS.filter(a => a !== '--demo');
+if (unknownArgs.length) {
+  fatalConfig([
+    `Unknown argument(s): ${unknownArgs.join(' ')}`,
+    'Fix: the only flag is --demo (or --help). Everything else is an environment variable,',
+    'e.g. STRATA_URL=http://127.0.0.1:8080 BRIDGE_PORT=4190 node bridge.mjs',
+  ]);
+}
+// Demo mode (issue #35): a synthetic in-process engine so anyone can see the
+// page alive without an inference server. DEMO=1 or --demo; clearly labelled
+// everywhere, and the privacy contract (key gating, loopback default,
+// fail-closed bind) is unchanged.
+const DEMO = CLI_ARGS.includes('--demo') || ['1', 'true', 'yes'].includes(String(process.env.DEMO || '').toLowerCase());
+if (process.env.DEMO && !DEMO) {
+  fatalConfig([
+    `DEMO="${process.env.DEMO}" is not a value I understand.`,
+    'Fix: use DEMO=1 (or --demo) for demo mode, or leave DEMO unset for a real engine.',
+  ]);
+}
+function parseStrataUrl(raw) {
+  let u;
+  try { u = new URL(raw); } catch {
+    fatalConfig([
+      `STRATA_URL="${raw}" is not a valid URL.`,
+      'Fix: give the engine base URL including scheme and port,',
+      'e.g. STRATA_URL=http://127.0.0.1:8080 node bridge.mjs',
+    ]);
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    fatalConfig([
+      `STRATA_URL="${raw}" uses scheme "${u.protocol}" — only http:// and https:// engines are supported.`,
+      'Fix: e.g. STRATA_URL=http://127.0.0.1:8080 node bridge.mjs',
+    ]);
+  }
+  if (u.username || u.password) {
+    fatalConfig([
+      'STRATA_URL contains embedded credentials, which would leak into logs and process lists.',
+      'Fix: remove them from the URL and pass the engine key as UPSTREAM_API_KEY instead.',
+    ]);
+  }
+  if (u.search || u.hash) {
+    fatalConfig([
+      `STRATA_URL="${raw}" must be a plain base URL without a query string or fragment.`,
+      'Fix: e.g. STRATA_URL=http://127.0.0.1:8080 node bridge.mjs',
+    ]);
+  }
+  // Trailing slashes are the natural copy-paste; upstream paths are appended
+  // as `${STRATA}/v1/...`, so strip them instead of producing `//v1/...`.
+  return u.href.replace(/\/+$/, '');
+}
+let STRATA = parseStrataUrl(process.env.STRATA_URL || 'http://127.0.0.1:8080');
+let demoServer = null;
+let demoTimer = null;
+if (DEMO) {
+  if (process.env.STRATA_URL) {
+    console.warn('[bridge] DEMO mode: STRATA_URL is set but ignored — the synthetic demo engine is the upstream.');
+  }
+  demoServer = createDemoEngine({ label: 'demo', model: 'demo-model' });
+  await new Promise((resolve, reject) => {
+    demoServer.once('error', reject);
+    demoServer.listen(0, '127.0.0.1', resolve);
+  }).catch(e => fatalConfig([`Could not start the demo engine: ${e?.message || e}`]));
+  STRATA = `http://127.0.0.1:${demoServer.address().port}`;
+}
 // Process-level guards: never die on stray rejections/exceptions.
 process.on('unhandledRejection', e => console.error('[bridge] unhandled rejection:', e?.message || e));
 process.on('uncaughtException', e => console.error('[bridge] uncaught exception:', e?.message || e));
 
-const pn = Number(process.env.BRIDGE_PORT || 4190);
-const PORT = Number.isFinite(pn) && pn > 0 && pn < 65536 ? pn : 4190;
+const PORT = (() => {
+  const raw = process.env.BRIDGE_PORT;
+  if (raw === undefined || raw === '') return 4190;
+  if (!/^\d+$/.test(raw.trim()) || Number(raw) < 1 || Number(raw) > 65535) {
+    fatalConfig([
+      `BRIDGE_PORT="${raw}" is not a valid port (want an integer 1-65535).`,
+      'Fix: e.g. BRIDGE_PORT=4190 node bridge.mjs — or leave it unset for the default 4190.',
+    ]);
+  }
+  return Number(raw);
+})();
 
 // Privacy contract: when REALTIME_KEY is set, private endpoints (GET/DELETE /buffer,
 // GET /recording, GET /feed, GET /model) and POST /chat require the key via header
@@ -89,6 +184,17 @@ const LAUNCH_JSON = process.env.STRATA_LAUNCH || null;
 // protection — DNS-rebinding hardening requires explicitly configured origins.
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
+for (const origin of ALLOWED_ORIGINS) {
+  let ok = false;
+  try { const u = new URL(origin); ok = (u.protocol === 'http:' || u.protocol === 'https:') && u.origin === origin; } catch { ok = false; }
+  if (!ok) {
+    fatalConfig([
+      `ALLOWED_ORIGINS entry "${origin}" is not a valid origin.`,
+      'Fix: comma-separated scheme://host[:port] origins with no path,',
+      'e.g. ALLOWED_ORIGINS=https://portal.example.com node bridge.mjs',
+    ]);
+  }
+}
 function originBlocked(req) {
   if (!ALLOWED_ORIGINS.length) return false;              // unset -> no opinion (baseline protections apply)
   const origin = req.headers.origin;
@@ -362,7 +468,7 @@ async function pollTelemetry() {
       // A 200 does not mean strata: trust the engine's OWN label; unrecognised
       // labels stay 'openai-generic' rather than guessing an identity (issue #7).
       const ek = String(t.engine || '').toLowerCase();
-      const next = /limbo/.test(ek) ? 'limbo' : /llama/.test(ek) ? 'llama.cpp' : /ollama/.test(ek) ? 'ollama' : 'openai-generic';
+      const next = DEMO ? 'demo' : /limbo/.test(ek) ? 'limbo' : /llama/.test(ek) ? 'llama.cpp' : /ollama/.test(ek) ? 'ollama' : 'openai-generic';
       if (adapter.name !== next || engineMode !== next) {
         adapter.name = next; engineMode = next;
         console.log(`[bridge] engine '${next}' (telemetry label: ${t.engine || 'unset'})`);
@@ -375,7 +481,8 @@ async function pollTelemetry() {
     caps.lifecycle = !!(t.activity?.events?.length || (t.recent || []).length);
     // keep payload small & stable for the page
     latestSys = {
-      engine: t.engine || engineMode,
+      engine: DEMO ? 'demo' : (t.engine || engineMode),
+      demo: DEMO, // issue #35: page shows a persistent DEMO banner when true
       sampled_at: t.sampled_at,
       model: t.model,
       // Pass-through: sections no probe proves are null/omitted, never zero-filled (issue #7).
@@ -795,7 +902,7 @@ const server = http.createServer(async (req, res) => {
     if (latestSys) res.write(`event: sys\ndata: ${JSON.stringify(latestSys)}\n\n`);
     // Offline marker carries the SAME additive adapter info (issue #7): honest
     // probe state even before any poll succeeded — never a guessed identity.
-    else res.write(`event: sys\ndata: ${JSON.stringify({ engine: engineMode, sampled_at: Date.now() / 1000, offline: true, adapter: { name: adapter.name, probes: { telemetry: caps.telemetry, props: caps.props, slots: caps.slots, metrics: caps.metrics } } })}\n\n`);
+    else res.write(`event: sys\ndata: ${JSON.stringify({ engine: DEMO ? 'demo' : engineMode, demo: DEMO, sampled_at: Date.now() / 1000, offline: true, adapter: { name: adapter.name, probes: { telemetry: caps.telemetry, props: caps.props, slots: caps.slots, metrics: caps.metrics } } })}\n\n`);
     // Private 'buffer' frame: suppressed for anonymous clients.
     if (res.sseAuthed) res.write(`event: buffer\ndata: ${JSON.stringify(bufferState())}\n\n`);
     sseClients.add(res);
@@ -981,13 +1088,14 @@ const server = http.createServer(async (req, res) => {
   // Issue #19: liveness vs readiness. /health says NOTHING about the upstream.
   if (url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    return res.end(JSON.stringify({ ok: true, uptime_s: +process.uptime().toFixed(1), engine: engineMode, version: VERSION }));
+    return res.end(JSON.stringify({ ok: true, uptime_s: +process.uptime().toFixed(1), engine: DEMO ? 'demo' : engineMode, demo: DEMO, version: VERSION }));
   }
   // Readiness: upstream reachability, adapter, last poll state, capability matrix.
   if (url.pathname === '/status') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     return res.end(JSON.stringify({
       alive: true,
+      demo: DEMO,
       upstream_reachable: lastPollOk,
       adapter: engineMode,
       last_poll_ok: lastPollOk,
@@ -1021,6 +1129,8 @@ function shutdown(sig) {
   shuttingDown = true;
   console.log(`[bridge] ${sig} received — draining`);
   clearInterval(pollTimer);
+  if (demoTimer) clearInterval(demoTimer);
+  if (demoServer) { try { demoServer.close(); } catch {} }
   for (const res of sseClients) {
     clearInterval(res.hbTimer);
     try { res.end(); } catch {}
@@ -1049,4 +1159,45 @@ server.on('error', e => {
   }
   process.exit(1);
 });
-server.listen(PORT, BIND_HOST, () => console.log(`realtime bridge on http://${BIND_HOST}:${PORT} (strata ${STRATA})`));
+// Periodic synthetic generation (issue #35): drives the demo through the
+// bridge's own /chat capture path, so tokens, feed rows and lifecycle move
+// exactly like a real proxied turn — with prompts that say DEMO out loud.
+const DEMO_PROMPTS = [
+  'DEMO synthetic prompt: watch these tokens stream in',
+  'DEMO synthetic prompt: no real engine is running',
+  'DEMO synthetic prompt: point STRATA_URL at your engine for real data',
+];
+let demoBusy = false;
+let demoTick = 0;
+async function demoGenerate() {
+  if (demoBusy || shuttingDown) return;
+  demoBusy = true;
+  try {
+    const host = (BIND_HOST === '0.0.0.0' || BIND_HOST === '::') ? '127.0.0.1' : BIND_HOST;
+    const urlHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+    const headers = { 'Content-Type': 'application/json' };
+    if (KEY) headers['x-realtime-key'] = KEY; // operator's own key, server-side only; never logged
+    const r = await fetch(`http://${urlHost}:${PORT}/chat`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ messages: [{ role: 'user', content: DEMO_PROMPTS[demoTick++ % DEMO_PROMPTS.length] }], max_tokens: 64 }),
+      signal: AbortSignal.timeout(15000),
+    });
+    await r.text(); // drain the capture response so the turn seals cleanly
+  } catch { /* demo generation is best-effort; the next tick retries */ }
+  demoBusy = false;
+}
+server.listen(PORT, BIND_HOST, () => {
+  // Effective config summary (issue #36): bind, port, upstream ORIGIN only —
+  // never keys, never a full URL that could carry credentials or paths.
+  let upstreamOrigin = STRATA;
+  try { upstreamOrigin = new URL(STRATA).origin; } catch {}
+  if (DEMO) {
+    console.log(`[bridge] DEMO MODE — synthetic data only, no real engine connected.`);
+    console.log(`realtime bridge (DEMO) on http://${BIND_HOST}:${PORT} (upstream: built-in demo engine)`);
+    console.log('[bridge] Open the page and watch it move; restart without --demo/DEMO=1 for your real engine.');
+    setTimeout(demoGenerate, 1000);
+    demoTimer = setInterval(demoGenerate, 7000);
+  } else {
+    console.log(`realtime bridge on http://${BIND_HOST}:${PORT} (upstream ${upstreamOrigin})`);
+  }
+});

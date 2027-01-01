@@ -38,20 +38,21 @@ if [ -n "${BRIDGE_PORT:-}" ]; then
   P_OPEN=$((PORT + 3))             # ATLAS_INSECURE_EXPOSE escape-hatch probe
   P_ORIGIN=$((PORT + 4))           # origin-allowlist probe
   P_SHUT=$((PORT + 5))             # graceful-shutdown probe
+  P_DEMO=$((PORT + 6))             # demo-mode probe (issue #35)
 else
-  PORT=""; P_FAIL=""; P_LOOP=""; P_OPEN=""; P_ORIGIN=""; P_SHUT=""
+  PORT=""; P_FAIL=""; P_LOOP=""; P_OPEN=""; P_ORIGIN=""; P_SHUT=""; P_DEMO=""
   for _try in 1 2 3 4 5; do
     _ports=""
-    for _i in 1 2 3 4 5 6; do
+    for _i in 1 2 3 4 5 6 7; do
       _p=$(free_port 2>/dev/null) || { echo "FAIL python3 unavailable for port selection"; fail=1; exit 1; }
       case " $_ports " in *" $_p "*) _p="" ;; esac
       [ -n "$_p" ] && _ports="$_ports $_p"
     done
     # shellcheck disable=SC2086
     set -- $_ports
-    if [ "$#" = "6" ]; then PORT=$1; P_FAIL=$2; P_LOOP=$3; P_OPEN=$4; P_ORIGIN=$5; P_SHUT=$6; break; fi
+    if [ "$#" = "7" ]; then PORT=$1; P_FAIL=$2; P_LOOP=$3; P_OPEN=$4; P_ORIGIN=$5; P_SHUT=$6; P_DEMO=$7; break; fi
   done
-  [ -n "$PORT" ] || { echo "FAIL could not grab six distinct free ports"; fail=1; exit 1; }
+  [ -n "$PORT" ] || { echo "FAIL could not grab seven distinct free ports"; fail=1; exit 1; }
   echo "ok   picked free ports: main=$PORT fail=$P_FAIL loop=$P_LOOP open=$P_OPEN origin=$P_ORIGIN shut=$P_SHUT"
 fi
 BASE="http://127.0.0.1:$PORT"
@@ -78,6 +79,8 @@ not_contains() { # desc needle haystack
 
 node --check bridge.mjs || exit 1
 node --check lib/recording.mjs || exit 1
+node --check lib/demo-engine.mjs || exit 1
+node --check tests/mock-engine.mjs || exit 1
 echo "ok   syntax checks"
 
 # ---- version consistency (issues #28/#30): VERSION is the single source ----
@@ -286,5 +289,65 @@ rc=$?
 check "second bridge on same port exits nonzero" 1 "$rc"
 contains "port-in-use message is actionable" "already in use" "$(cat "$TMP/port-in-use.log" 2>/dev/null)"
 check "main bridge still healthy after port clash" 200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/health")"
+
+# ---- startup validation (issue #36): misconfiguration fails fast, actionably --
+expect_config_fail() { # desc needle env-assignments...
+  _desc="$1"; _needle="$2"; shift 2
+  timeout 10 env "$@" node bridge.mjs >"$TMP/cfgfail.log" 2>&1
+  _rc=$?
+  check "$_desc exits nonzero" 1 "$_rc"
+  contains "$_desc message names the fix" "$_needle" "$(cat "$TMP/cfgfail.log" 2>/dev/null)"
+}
+expect_config_fail "BRIDGE_PORT=abc"        "BRIDGE_PORT"  REALTIME_KEY="$KEY" BRIDGE_PORT=abc STRATA_URL="$UPSTREAM"
+expect_config_fail "BRIDGE_PORT=70000"      "BRIDGE_PORT"  REALTIME_KEY="$KEY" BRIDGE_PORT=70000 STRATA_URL="$UPSTREAM"
+expect_config_fail "STRATA_URL not a URL"   "STRATA_URL"   REALTIME_KEY="$KEY" BRIDGE_PORT="$P_FAIL" STRATA_URL="not-a-url"
+expect_config_fail "STRATA_URL wrong scheme" "STRATA_URL"  REALTIME_KEY="$KEY" BRIDGE_PORT="$P_FAIL" STRATA_URL="ftp://127.0.0.1:8080"
+expect_config_fail "STRATA_URL credentials" "UPSTREAM_API_KEY" REALTIME_KEY="$KEY" BRIDGE_PORT="$P_FAIL" STRATA_URL="http://user:pass@127.0.0.1:8080"
+expect_config_fail "DEMO=banana"            "DEMO"         REALTIME_KEY="$KEY" BRIDGE_PORT="$P_FAIL" DEMO=banana
+timeout 10 node bridge.mjs --bogus >"$TMP/cfgfail.log" 2>&1; _rc=$?
+check "unknown flag exits nonzero" 1 "$_rc"
+contains "unknown flag message shows --demo" "--demo" "$(cat "$TMP/cfgfail.log" 2>/dev/null)"
+timeout 10 node bridge.mjs --help >"$TMP/help.log" 2>&1; _rc=$?
+check "--help exits 0" 0 "$_rc"
+contains "--help documents --demo" "--demo" "$(cat "$TMP/help.log" 2>/dev/null)"
+
+# Trailing-slash STRATA_URL boots (paths must not become //v1/...; e2e proves
+# it against the mock engine, here the dead upstream just has to start).
+env REALTIME_KEY="$KEY" BRIDGE_PORT="$P_FAIL" BRIDGE_BIND="$BIND" STRATA_URL="http://127.0.0.1:9/" \\
+  node bridge.mjs >"$TMP/slash.log" 2>&1 &
+_slash_pid=$!; pids="$pids $_slash_pid"
+if wait_up "http://127.0.0.1:$P_FAIL"; then echo "ok   trailing-slash STRATA_URL boots"; else echo "FAIL trailing-slash STRATA_URL did not boot"; fail=1; fi
+contains "boot log shows effective upstream origin" "upstream http://127.0.0.1:9" "$(cat "$TMP/slash.log" 2>/dev/null)"
+kill "$_slash_pid" 2>/dev/null; wait "$_slash_pid" 2>/dev/null
+
+# ---- demo mode (issue #35): synthetic engine, labelled, privacy unchanged ----
+env REALTIME_KEY="$KEY" BRIDGE_PORT="$P_DEMO" BRIDGE_BIND="$BIND" DEMO=1 \\
+  node bridge.mjs >"$TMP/demo.log" 2>&1 &
+_demo_pid=$!; pids="$pids $_demo_pid"
+DEMO_BASE="http://127.0.0.1:$P_DEMO"
+if ! wait_up "$DEMO_BASE"; then echo "FAIL demo bridge never came up (see $TMP/demo.log)"; fail=1; else
+  contains "demo boot log says DEMO MODE" "DEMO MODE" "$(cat "$TMP/demo.log" 2>/dev/null)"
+  demo_health=$(curl -s --max-time 5 "$DEMO_BASE/health")
+  contains "demo /health engine is demo" '"engine":"demo"' "$demo_health"
+  contains "demo /health flags demo" '"demo":true' "$demo_health"
+  demo_status=$(curl -s --max-time 5 "$DEMO_BASE/status")
+  contains "demo /status flags demo" '"demo":true' "$demo_status"
+  demo_page=$(curl -s --max-time 5 "$DEMO_BASE/")
+  contains "demo page carries the DEMO banner element" 'id="demo-banner"' "$demo_page"
+  contains "demo banner text says synthetic" "DEMO — synthetic data" "$demo_page"
+  check "demo POST /chat still gated without key" 401 \\
+    "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST "$DEMO_BASE/chat" -H 'content-type: application/json' -d '{"messages":[{"role":"user","content":"hi"}]}')"
+  # Let the first periodic synthetic generation run, then prove: anonymous SSE
+  # sees the public demo-labelled sys frame but no private tok frames.
+  sleep 3
+  demo_sse=$(curl -sN --max-time 2 "$DEMO_BASE/events" 2>/dev/null | head -c 16000)
+  contains "demo sys frame flags demo" '"demo":true' "$demo_sse"
+  contains "demo sys frame engine is demo" '"engine":"demo"' "$demo_sse"
+  not_contains "demo anonymous SSE gets no private tok frames" "event: tok" "$demo_sse"
+  demo_feed=$(curl -s --max-time 5 "$DEMO_BASE/feed" -H "x-realtime-key: $KEY")
+  contains "demo feed shows synthetic generation" "DEMO synthetic prompt" "$demo_feed"
+  contains "demo feed engine is demo" '"engine":"demo"' "$demo_feed"
+fi
+kill "$_demo_pid" 2>/dev/null; wait "$_demo_pid" 2>/dev/null
 
 if [ "$fail" = "0" ]; then echo "smoke OK"; else exit 1; fi
