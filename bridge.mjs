@@ -27,12 +27,22 @@ const agentInflight = new Map(); // agent request id → admitted time (for elap
 // may arrive numeric or string; every comparison goes through this single form.
 function normId(x) { return String(x ?? '').trim(); }
 import { readFile, stat } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { buildRecording, trimStrataEntries } from './lib/recording.mjs';
 
 const ROOT = fileURLToPath(new URL('.', import.meta.url));
+// Single source of truth for the release version (issue #30): the VERSION file
+// next to this script. A standalone copy of bridge.mjs without VERSION reports
+// 'unknown' rather than a stale hardcoded number.
+const VERSION = (() => {
+  try {
+    const v = readFileSync(join(ROOT, 'VERSION'), 'utf8').trim();
+    return /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(v) ? v : 'unknown';
+  } catch { return 'unknown'; }
+})();
 const STRATA = process.env.STRATA_URL || 'http://127.0.0.1:8080';
 // Process-level guards: never die on stray rejections/exceptions.
 process.on('unhandledRejection', e => console.error('[bridge] unhandled rejection:', e?.message || e));
@@ -971,7 +981,7 @@ const server = http.createServer(async (req, res) => {
   // Issue #19: liveness vs readiness. /health says NOTHING about the upstream.
   if (url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    return res.end(JSON.stringify({ ok: true, uptime_s: +process.uptime().toFixed(1), engine: engineMode, version: '1.1.1' }));
+    return res.end(JSON.stringify({ ok: true, uptime_s: +process.uptime().toFixed(1), engine: engineMode, version: VERSION }));
   }
   // Readiness: upstream reachability, adapter, last poll state, capability matrix.
   if (url.pathname === '/status') {
