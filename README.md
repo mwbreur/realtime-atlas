@@ -23,7 +23,12 @@ honest `openai-generic` when nothing identifies itself (#7/#17). Wire format:
 
 Requires **Node.js 18+** (tested on v22). Nothing else — no npm install, no build step.
 
+Get the code (or download the tarball from
+[Releases](https://github.com/mwbreur/realtime-atlas/releases) and unpack it):
+
 ```bash
+git clone https://github.com/mwbreur/realtime-atlas.git
+cd realtime-atlas
 node bridge.mjs
 ```
 
@@ -180,6 +185,28 @@ live engine remain optional and live outside the repo.
 - **Performance** (#11): static responses carry weak ETags (`If-None-Match` → 304) and gzip
   for text-ish payloads over 4 KB; bundled atlas/assets get a short public cache while
   stateful endpoints stay `no-store`.
+
+## Troubleshooting
+
+- **Page loads but everything says not exported / openai-generic** — the
+  bridge could not positively identify your engine. Check `GET /status`:
+  `upstream_reachable`, `adapter`, and `last_error` (a category like
+  `refused`/`timeout`, never a stack trace) tell you whether `STRATA_URL`
+  points at a live engine.
+- **Bridge refuses to start** — a non-loopback `BRIDGE_BIND` without
+  `REALTIME_KEY` fails closed on purpose; set a key (recommended) or
+  `ATLAS_INSECURE_EXPOSE=1` if you really mean it.
+- **401 on feed/buffer/model** — `REALTIME_KEY` is set and the page has not
+  unlocked yet; enter the key in the page (it is sent as `x-realtime-key`).
+- **Port already in use** — another bridge is on `BRIDGE_PORT` (default
+  4190); stop it or pick another port.
+
+## Contributing & security
+
+Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) (zero-dependency
+rule, honesty policy, and how to run the suites). Found a security issue?
+Please report it privately per [SECURITY.md](SECURITY.md), not as a public
+issue.
 
 ## License
 

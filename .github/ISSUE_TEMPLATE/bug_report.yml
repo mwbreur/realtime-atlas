@@ -1,0 +1,40 @@
+name: Bug report
+description: Something behaves incorrectly
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Bridge and Node.js versions
+      description: "`GET /health` reports the bridge version; `node --version` for Node"
+      placeholder: "bridge 1.1.1, Node v22.x"
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Inference engine behind the bridge
+      options:
+        - Strata
+        - Limbo (patched)
+        - Limbo (stock)
+        - llama.cpp / llama-server
+        - Ollama
+        - vLLM
+        - Other OpenAI-compatible
+        - None / dead upstream
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include relevant env vars with values redacted (never paste a real REALTIME_KEY or upstream API key), and the /status output if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behaviour
+    validations:
+      required: true
