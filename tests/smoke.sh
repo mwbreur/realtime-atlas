@@ -90,7 +90,7 @@ echo "ok   syntax checks"
 # now read VERSION at runtime, so the only hand-written copy left to check
 # is the CHANGELOG top entry; the greps below pin the derivation in place.
 _v="$(tr -d '[:space:]' < VERSION)"
-_top="$(grep -m1 '^## \[' CHANGELOG.md)"
+_top="$(grep -m1 -E '^## \[[0-9]' CHANGELOG.md)"  # first versioned entry; [Unreleased] may sit above it
 case "$_top" in "## [$_v]"*) echo "ok   CHANGELOG top entry is $_v" ;; *) echo "FAIL CHANGELOG top entry '$_top' is not $_v"; fail=1 ;; esac
 for _f in bridge.mjs tests/smoke.sh tests/e2e.sh; do
   if grep -q 'VERSION' "$_f"; then echo "ok   $_f derives version from VERSION"; else echo "FAIL $_f no longer reads VERSION"; fail=1; fi

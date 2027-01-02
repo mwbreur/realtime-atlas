@@ -3,3 +3,6 @@ contact_links:
   - name: Security vulnerability
     url: https://github.com/mwbreur/realtime-atlas/security/advisories/new
     about: Report privately via GitHub Security Advisories — not as a public issue.
+  - name: Questions & ideas
+    url: https://github.com/mwbreur/realtime-atlas/discussions
+    about: Ask setup questions, share your setup, or propose ideas in Discussions.
