@@ -28,6 +28,7 @@ node --check bridge.mjs || exit 1
 node --check lib/recording.mjs || exit 1
 node --check tests/mock-engine.mjs || exit 1
 node --check lib/demo-engine.mjs || exit 1
+node --check tests/correlation.mjs || exit 1
 echo "ok   syntax checks (bridge, recording lib, mock engine)"
 
 # ---- runtime-chosen free ports (python3 ephemeral bind; retry on collision) ----
@@ -174,5 +175,9 @@ check "GET /feed anonymous -> 401"       401 "$(curl -s -o /dev/null -w '%{http_
 check "GET /model anonymous -> 401"      401 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/model")"
 check "GET /auth wrong key -> 401"       401 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/auth" -H "$bogus_hdr")"
 check "process survived the whole run"   200 "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE/health")"
+
+# ---- concurrent request correlation regression (issues #3/#6) ----------------
+# Self-contained: boots its own mock upstream + bridge on free ports.
+if node tests/correlation.mjs; then :; else echo "FAIL request correlation regression"; fail=1; fi
 
 if [ "$fail" = "0" ]; then echo "e2e OK"; else echo "e2e FAILED"; exit 1; fi
