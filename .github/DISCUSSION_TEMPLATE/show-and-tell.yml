@@ -1,0 +1,12 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        🎉 Show us your setup! Screenshots and stories about how you run Realtime Atlas — your engine, your models, your hardware — are exactly the encouragement that keeps a hobby project going. Please redact keys and private host details from screenshots.
+  - type: textarea
+    id: showcase
+    attributes:
+      label: Your setup / story
+      description: What engine and hardware are you watching with it? Screenshots welcome — drag and drop them in.
+    validations:
+      required: true

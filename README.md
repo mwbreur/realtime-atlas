@@ -230,6 +230,10 @@ issue.
 
 ## Support
 
+Questions, ideas, or a setup you're proud of? Join the
+[Discussions](https://github.com/mwbreur/realtime-atlas/discussions) — hearing
+from people who actually use it genuinely helps.
+
 Realtime Atlas is a hobby project and free to use. If you find it useful and would like to chip in toward the time and hosting behind it, you can do so via [PayPal](https://paypal.me/MichielBreur) — entirely optional, and appreciated.
 
 ## License

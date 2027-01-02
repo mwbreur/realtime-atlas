@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented here. Format follows Keep a Changelog.
 
+## [Unreleased]
+
+Changes on `main` since 1.1.1, not yet in a release. The README quickstart's
+demo mode is among them — a downloaded 1.1.1 tarball does not have it yet.
+
+### Added
+- **Demo mode (#35, #37)**: `node bridge.mjs --demo` (or `DEMO=1`) runs a
+  built-in synthetic engine so the page comes alive with no inference server
+  running. Demo data is labelled **DEMO — synthetic data** in a persistent
+  banner, the engine chip, and the bridge log; `STRATA_URL` is ignored and the
+  privacy contract is unchanged.
+- **Startup validation (#36, #37)**: invalid configuration (bad `BRIDGE_PORT`,
+  non-http(s) `STRATA_URL`, Node older than 18, …) fails fast at startup with a
+  message naming the bad value and the fix, instead of starting half-broken.
+- **Donation link (#38)**: optional PayPal link in the README Support section
+  and `.github/FUNDING.yml`.
+
+### Fixed
+- **Listen errors fail fast (#34)**: a port clash (or other listen failure)
+  exits with an actionable message instead of leaving a zombie process.
+- **Proxied prompt preview (#37)**: the feed keeps the proxied prompt preview
+  after a turn seals.
+
 ## [1.1.1] - 2027-01-01
 
 Gate-state correctness fixes found by the e2e verification suite.
