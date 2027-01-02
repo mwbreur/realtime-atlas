@@ -24,7 +24,9 @@ honest `openai-generic` when nothing identifies itself (#7/#17). Wire format:
 Requires **Node.js 18+** (tested on v22). Nothing else — no npm install, no build step.
 
 Get the code (or download the tarball from
-[Releases](https://github.com/mwbreur/realtime-atlas/releases) and unpack it):
+[Releases](https://github.com/mwbreur/realtime-atlas/releases) and unpack it —
+note the demo mode below is on `main` but not in the 1.1.1 tarball yet, so
+clone the repo if you want to try it):
 
 ```bash
 git clone https://github.com/mwbreur/realtime-atlas.git
@@ -45,6 +47,8 @@ Demo data is labelled **DEMO — synthetic data** in a persistent banner, the
 engine chip, and the bridge log; it can never be confused with a real engine.
 The privacy contract is unchanged (loopback by default, `REALTIME_KEY` still
 gates private surfaces). Restart without `--demo` once your engine is up.
+
+`node bridge.mjs --help` prints the short version of all this.
 
 Point it somewhere else:
 
@@ -224,7 +228,8 @@ live engine remain optional and live outside the repo.
 ## Contributing & security
 
 Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) (zero-dependency
-rule, honesty policy, and how to run the suites). Found a security issue?
+rule, honesty policy, and how to run the suites) and the
+[Code of Conduct](CODE_OF_CONDUCT.md). Found a security issue?
 Please report it privately per [SECURITY.md](SECURITY.md), not as a public
 issue.
 

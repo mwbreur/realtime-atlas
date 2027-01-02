@@ -7,7 +7,8 @@ security-relevant. The model is documented in the README section
 
 ## Supported versions
 
-Only the latest release line receives security fixes. Please reproduce on
+Only the latest release line receives security fixes (currently the 1.1.x
+line, latest release 1.1.1; older lines are unsupported). Please reproduce on
 the latest release (or `main`) before reporting.
 
 ## Reporting a vulnerability

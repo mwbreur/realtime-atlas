@@ -18,6 +18,14 @@ demo mode is among them — a downloaded 1.1.1 tarball does not have it yet.
   message naming the bad value and the fix, instead of starting half-broken.
 - **Donation link (#38)**: optional PayPal link in the README Support section
   and `.github/FUNDING.yml`.
+- **Discussion templates (#40)**: templates for the enabled Discussions
+  (general, ideas, Q&A, show-and-tell), a Discussions invitation in the
+  README Support section, and a Discussions contact link in the
+  issue-template chooser.
+- **Code of Conduct**: added [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)
+  (Contributor Covenant 2.1), linked from the README and
+  [`CONTRIBUTING.md`](CONTRIBUTING.md), which also gained
+  questions/review-pace notes.
 
 ### Fixed
 - **Listen errors fail fast (#34)**: a port clash (or other listen failure)

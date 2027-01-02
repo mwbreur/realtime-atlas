@@ -23,6 +23,7 @@ body:
         - vLLM
         - Other OpenAI-compatible
         - None / dead upstream
+        - Demo mode (--demo, no engine)
     validations:
       required: true
   - type: textarea
