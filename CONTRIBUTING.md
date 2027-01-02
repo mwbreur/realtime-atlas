@@ -35,10 +35,22 @@ Both suites are parallel-safe locally; CI runs them on Node 18/20/22.
 - Work on a short-lived branch; open the PR against `main`.
 - Keep it focused; say what changed, why, and how it was verified. State
   honestly what was not tested (e.g. "not run against a real llama.cpp").
-- Version bumps: update `VERSION` and the `CHANGELOG.md` top entry together
-  — the bridge and test suites read `VERSION`, and a smoke-suite guard fails
-  CI if the changelog disagrees.
+- User-visible changes get a short entry under `## [Unreleased]` in
+  `CHANGELOG.md` in the same PR. Version bumps: update `VERSION` and rename
+  the Unreleased section to the new version together — the bridge and test
+  suites read `VERSION`, and a smoke-suite guard fails CI if the changelog's
+  top versioned entry disagrees.
 - Never commit real keys or private host details.
+
+## Questions, and how fast things move
+
+Setup questions, ideas and "show your setup" belong in
+[Discussions](https://github.com/mwbreur/realtime-atlas/discussions);
+reproducible bugs and concrete proposals belong in issues. This is a hobby
+project maintained in spare time, so review can take a while — a friendly
+ping on a quiet PR after a week or two is fine, and small focused PRs are
+much easier to review than large ones. Everyone taking part is expected to
+follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Security issues
 
